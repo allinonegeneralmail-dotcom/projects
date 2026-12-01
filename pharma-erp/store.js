@@ -145,6 +145,13 @@ function isoDate(value, label = 'Date') {
   return s;
 }
 
+// Without the business's own state every bill would be taxed as a local one.
+function companyState(value) {
+  const state = text(value, 'State', { max: 60 });
+  if (!state) throw new ValidationError('Choose your state. It decides whether a bill is charged CGST + SGST or IGST.');
+  return state;
+}
+
 function expiryMonth(value) {
   const s = typeof value === 'string' ? value : '';
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(s)) throw new ValidationError('Expiry must be a month and year.');
@@ -319,7 +326,7 @@ export function openStore(path = ':memory:') {
     // Checks company details without saving them.
     validCompany: input => ({
       name: text(input.name, 'Business name', { required: true }), address: text(input.address, 'Address', { max: 400 }),
-      state: text(input.state, 'State', { max: 60 }), gstin: text(input.gstin, 'GSTIN', { max: 20 }).toUpperCase(),
+      state: companyState(input.state), gstin: text(input.gstin, 'GSTIN', { max: 20 }).toUpperCase(),
       dl_no: text(input.dl_no, 'Drug licence no.', { max: 80 }), phone: text(input.phone, 'Phone', { max: 30 }),
     }),
     saveCompany(input) {

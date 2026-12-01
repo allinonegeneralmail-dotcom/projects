@@ -92,12 +92,16 @@ function row(path, title, sub, end, endSub) {
 function form(submitLabel, onSubmit, ...content) {
   const alert = h('p', { class: 'alert', role: 'alert', hidden: true });
   const button = h('button', { class: 'btn primary block', type: 'submit' }, submitLabel);
+  let busy = false;
   const el = h('form', {
     noValidate: true,
     onsubmit: async event => {
       event.preventDefault();
+      if (busy) return;
       alert.hidden = true;
-      button.disabled = true;
+      // Not `disabled`: that would throw keyboard focus off the button.
+      busy = true;
+      button.setAttribute('aria-disabled', 'true');
       try {
         await onSubmit(Object.fromEntries(new FormData(el)));
       } catch (err) {
@@ -106,7 +110,8 @@ function form(submitLabel, onSubmit, ...content) {
         alert.scrollIntoView({ block: 'nearest' });
         if (!(err instanceof ApiError)) console.error(err);
       } finally {
-        button.disabled = false;
+        busy = false;
+        button.removeAttribute('aria-disabled');
       }
     },
   }, ...content, alert, button);
@@ -165,7 +170,7 @@ function authScreen(session) {
       session.needsSetupCode && field('Setup code', input('setup_code', { inputMode: 'numeric', autocomplete: 'off' }),
         'The 6-digit code shown in the Pharma ERP window on the computer running the app.'),
       field('Business name', input('name', { required: true, autocomplete: 'organization' })),
-      field('State', stateInput(''), 'Decides whether a bill is charged CGST + SGST or IGST.'), statesList(),
+      field('State', stateInput(''), 'Needed: it decides whether a bill is charged CGST + SGST or IGST.'), statesList(),
       field('Your name', input('owner', { autocomplete: 'name' })),
       field('Username', input('username', { value: 'admin', autocomplete: 'username', autocapitalize: 'none' }), 'You sign in with this.'),
       field('Password', input('password', { type: 'password', autocomplete: 'new-password' }), 'At least 8 characters.'),
@@ -226,16 +231,36 @@ const searchItems = async q => (await api('GET', `/items?q=${encodeURIComponent(
 
 // Shared shell for the sale and purchase entry screens.
 function billForm({ title, back, partyType, partyLabel, partyInfo, extraFields, lineEditor, lineSummary, lineAmounts, submitLabel, submit }) {
-  const state = { party: null, item: null, lines: [], ref: newRef() };
+  // An unfinished bill is kept in this browser tab, so a stray tap on a menu
+  // (or a detour to add a customer) doesn't throw away what was typed.
+  const draftKey = `draft:${title}`;
+  const state = { party: null, item: null, lines: [], ref: newRef(), fields: {} };
+  let restored = false;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(draftKey) ?? 'null');
+    if (saved && (saved.party || saved.lines?.length)) {
+      Object.assign(state, { party: saved.party ?? null, lines: saved.lines ?? [], ref: saved.ref ?? state.ref, fields: saved.fields ?? {} });
+      restored = true;
+    }
+  } catch { /* storage unavailable or unreadable: start empty */ }
+  const keep = () => {
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({ party: state.party, lines: state.lines, ref: state.ref, fields: state.fields }));
+    } catch { /* ignore */ }
+  };
+  const forget = () => { try { sessionStorage.removeItem(draftKey); } catch { /* ignore */ } };
   const partySlot = h('div');
   const editorSlot = h('div', { class: 'stack' });
   const linesSlot = h('div');
+  const status = h('p', { class: 'sr-only', role: 'status' });
+  const focusSearch = () => setTimeout(() => editorSlot.querySelector('input')?.focus());
 
   const drawParty = () => partySlot.replaceChildren(...(state.party
-    ? [chosen(partyLabel, state.party.name, () => { state.party = null; drawParty(); }), partyInfo?.(state.party)].filter(Boolean)
+    ? [chosen(partyLabel, state.party.name, () => { state.party = null; keep(); drawParty(); partySlot.querySelector('input')?.focus(); }),
+      partyInfo?.(state.party)].filter(Boolean)
     : [picker({
       label: partyLabel, placeholder: 'Search by name', search: searchParties(partyType),
-      onPick: p => { state.party = p; drawParty(); },
+      onPick: p => { state.party = p; keep(); drawParty(); partySlot.querySelector('button')?.focus(); },
       emptyHint: h('span', null, `No ${partyType}s match. `, h('a', { href: `#/parties/new?type=${partyType}` }, `Add a ${partyType}`)),
     })]));
 
@@ -249,7 +274,14 @@ function billForm({ title, back, partyType, partyLabel, partyInfo, extraFields, 
       return;
     }
     const item = state.item;
-    const done = line => { if (line) state.lines.push({ item, ...line }); state.item = null; drawEditor(); drawLines(); };
+    const done = line => {
+      if (line) {
+        state.lines.push({ item, ...line });
+        status.textContent = `Added ${item.name}. ${count(state.lines.length, 'line')} on this bill.`;
+      }
+      state.item = null;
+      keep(); drawEditor(); drawLines(); focusSearch();
+    };
     editorSlot.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
     editorSlot.replaceChildren(
       chosen('Item', item.name, () => done(null)),
@@ -268,25 +300,44 @@ function billForm({ title, back, partyType, partyLabel, partyInfo, extraFields, 
         h('div', { class: 'end' }, h('span', { class: 'num' }, money(lineAmounts(line).taxable)),
           h('div', null, h('button', {
             type: 'button', class: 'btn quiet danger', 'aria-label': `Remove ${line.item.name}`,
-            onclick: () => { state.lines.splice(state.lines.indexOf(line), 1); drawLines(); },
+            onclick: () => {
+              state.lines.splice(state.lines.indexOf(line), 1);
+              status.textContent = `Removed ${line.item.name}. ${count(state.lines.length, 'line')} on this bill.`;
+              keep(); drawLines(); focusSearch();
+            },
           }, 'Remove')))),
       h('p', { class: 'muted' }, 'No lines yet. Search for an item above to add one.')),
-      state.lines.length > 0 && h('div', { class: 'totals' },
+      ...(state.lines.length ? [h('div', { class: 'totals' },
         h('div', null, h('span', null, 'Taxable'), h('span', { class: 'num' }, money(totals.taxable))),
         h('div', null, h('span', null, 'GST'), h('span', { class: 'num' }, money(totals.tax))),
-        h('div', { class: 'grand' }, h('span', null, 'Total'), h('span', { class: 'num' }, money(round2(totals.taxable + totals.tax))))));
+        h('div', { class: 'grand' }, h('span', null, 'Total'), h('span', { class: 'num' }, money(round2(totals.taxable + totals.tax)))))] : []));
   };
 
   drawParty(); drawEditor(); drawLines();
-  return page(title, { back },
-    form(submitLabel, async data => {
-      if (!state.party) throw new ApiError(`Choose a ${partyType} first.`);
-      if (!state.lines.length) throw new ApiError('Add at least one line.');
-      await submit(state, data);
-    },
-    partySlot, ...extraFields,
-    h('div', { class: 'panel stack' }, editorSlot),
-    linesSlot));
+  const el = form(submitLabel, async data => {
+    if (!state.party) throw new ApiError(`Choose a ${partyType} first.`);
+    if (!state.lines.length) throw new ApiError('Add at least one line.');
+    await submit(state, data);
+    forget();
+  },
+  partySlot, ...extraFields,
+  h('div', { class: 'panel stack' }, editorSlot),
+  linesSlot, status);
+  // Put back what was typed in the named fields (bill number, date…), and keep tracking them.
+  for (const [name, value] of Object.entries(state.fields)) {
+    const control = el.elements[name];
+    if (control && control.type !== 'checkbox') control.value = value;
+  }
+  el.addEventListener('input', event => {
+    if (event.target.name) { state.fields[event.target.name] = event.target.value; keep(); }
+  });
+  // Enter (or a phone keyboard's Go key) in a text or date box must not save the whole bill.
+  el.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && event.target.tagName === 'INPUT') event.preventDefault();
+  });
+  const notice = h('p', { class: 'panel' }, 'Your unfinished entry was kept. ',
+    h('button', { class: 'btn quiet', type: 'button', onclick: () => { forget(); render(); } }, 'Start again'));
+  return page(title, { back }, restored ? notice : null, el);
 }
 
 // Line fields are not part of the outer <form> submit, so they are read here.
@@ -315,29 +366,51 @@ const need = (value, message, { integer = false, min = 0 } = {}) => {
   return n;
 };
 
-function saleForm() {
+async function saleForm() {
+  const company = await api('GET', '/company');
   return billForm({
     title: 'New sale', back: ['sales', 'Sales'], partyType: 'customer', partyLabel: 'Customer',
     partyInfo(p) {
       const over = p.credit_limit > 0 && p.balance >= p.credit_limit;
-      return h('p', { class: 'muted' }, `Owes you ${money(p.balance)}`,
-        p.credit_limit > 0 && ` · Credit limit ${money(p.credit_limit)} `,
-        over && h('span', { class: 'tag danger' }, 'Limit reached'));
+      const other = company.state && p.state && company.state.toLowerCase() !== p.state.toLowerCase();
+      return h('div', null,
+        h('p', { class: 'muted' }, balanceText(p.balance, true),
+          p.credit_limit > 0 && ` · Credit limit ${money(p.credit_limit)} `,
+          over && h('span', { class: 'tag danger' }, 'Limit reached')),
+        // Which GST applies depends on both states; say so before the bill is saved.
+        !p.state || !company.state
+          ? h('p', { class: 'alert' }, !p.state
+            ? `No state is saved for this customer, so this bill will be charged CGST + SGST. If they are outside ${company.state || 'your state'}, `
+            : 'Your own state is not set, so every bill is charged CGST + SGST. ',
+          h('a', { href: !p.state ? `#/parties/${p.id}/edit` : '#/settings' }, !p.state ? 'add their state first' : 'Set your state'), '.')
+          : h('p', { class: 'muted' }, other ? `GST: IGST (customer is in ${p.state})` : 'GST: CGST + SGST (same state)'));
     },
     extraFields: [field('Invoice date', input('date', { type: 'date', value: todayIso(), required: true }))],
     submitLabel: 'Save sale',
     async lineEditor(item, done) {
-      const batches = await api('GET', `/items/${item.id}/batches`);
+      const inStock = await api('GET', `/items/${item.id}/batches`);
+      // Expired batches can't be billed, so don't offer them.
+      const month = todayIso().slice(0, 7);
+      const batches = inStock.filter(b => b.expiry >= month);
+      const expired = inStock.reduce((n, b) => n + (b.expiry < month ? b.qty : 0), 0);
       if (!batches.length) {
-        return [h('p', { class: 'alert' }, `${item.name} is out of stock. Add a purchase to bring it in.`)];
+        return [h('p', { class: 'alert' }, expired
+          ? `All ${expired} of ${item.name} in stock has expired and can’t be sold. Add a purchase, or return the expired stock to the supplier.`
+          : `${item.name} is out of stock. Add a purchase to bring it in.`)];
       }
       const batch = h('select', null, batches.map(b => h('option', { value: b.id },
         `${b.batch_no} · exp ${showExpiry(b.expiry)} · ${b.qty} in stock`)));
+      const mrpNote = h('span', null, `MRP ${money(batches[0].mrp)}`);
       const f = {
         batch, qty: numberInput('', { step: 1, inputMode: 'numeric' }), free: numberInput('', { step: 1, inputMode: 'numeric', value: 0 }),
         rate: numberInput('', { value: batches[0].sale_rate }), disc: numberInput('', { value: 0, max: 100 }),
       };
-      batch.addEventListener('change', () => { f.rate.value = batches.find(b => b.id === Number(batch.value)).sale_rate; });
+      batch.addEventListener('change', () => {
+        const b = batches.find(x => x.id === Number(batch.value));
+        f.rate.value = b.sale_rate;
+        mrpNote.textContent = `MRP ${money(b.mrp)}`;
+        alert.hidden = true;
+      });
       const scheme = item.scheme_qty > 0 && item.scheme_free > 0;
       if (scheme) {
         f.qty.addEventListener('input', () => { f.free.value = Math.floor((Number(f.qty.value) || 0) / item.scheme_qty) * item.scheme_free; });
@@ -347,15 +420,19 @@ function saleForm() {
         const qty = need(v.qty, 'Enter a whole-number quantity.', { integer: true });
         const free = need(v.free || 0, 'Free quantity must be a whole number.', { integer: true });
         if (qty + free < 1) throw new Error('Enter a quantity.');
-        if (qty + free > b.qty) throw new Error(`Only ${b.qty} in stock for batch ${b.batch_no}.`);
-        done({ batch: b, qty, free, rate: need(v.rate, 'Enter a rate.'), disc: need(v.disc || 0, 'Discount must be 0–100.') });
+        if (qty + free > b.qty) {
+          throw new Error(`Only ${b.qty} in stock for batch ${b.batch_no}${free ? ` (you entered ${qty} + ${free} free = ${qty + free})` : ''}. Reduce the quantity, or add the rest from another batch.`);
+        }
+        const disc = need(v.disc || 0, 'Discount must be a number from 0 to 100.');
+        if (disc > 100) throw new Error('Discount can’t be more than 100%.');
+        done({ batch: b, qty, free, rate: need(v.rate, 'Enter a rate.'), disc });
       });
       setTimeout(() => f.qty.focus());
       return [
-        field('Batch', batch, 'Earliest expiry is listed first.'),
+        field('Batch', batch, expired ? `Earliest expiry is listed first. ${expired} expired, not offered.` : 'Earliest expiry is listed first.'),
         h('div', { class: 'grid2 wide' },
           field('Quantity', f.qty), field('Free', f.free), field('Rate (₹)', f.rate), field('Discount %', f.disc)),
-        h('small', null, `MRP ${money(batches[0].mrp)} · GST ${item.gst_rate}%`,
+        h('small', null, mrpNote, ` · GST ${item.gst_rate}%`,
           scheme && ` · Scheme ${item.scheme_qty} + ${item.scheme_free} free (filled in for you)`), alert, button,
       ];
     },
@@ -390,6 +467,7 @@ function purchaseForm() {
       const { alert, button } = lineFields(f, 'Add line', v => {
         if (!v.batch_no.trim()) throw new Error('Enter the batch number.');
         if (!/^\d{4}-\d{2}$/.test(v.expiry)) throw new Error('Choose the expiry month.');
+        if (v.expiry < todayIso().slice(0, 7)) throw new Error('That expiry month has already passed. Check the month and year on the pack.');
         const qty = need(v.qty, 'Enter a whole-number quantity.', { integer: true });
         const free = need(v.free || 0, 'Free quantity must be a whole number.', { integer: true });
         if (qty + free < 1) throw new Error('Enter a quantity.');
@@ -564,7 +642,7 @@ async function orderView(id) {
   const ask = (label, ...content) => {
     alert.hidden = true;
     confirmSlot.replaceChildren(h('div', { class: 'panel stack', role: 'group', 'aria-label': label }, ...content));
-    confirmSlot.querySelector('button').focus();
+    confirmSlot.querySelectorAll('button').forEach((b, i, all) => { if (i === all.length - 1) b.focus(); });
   };
   const closeConfirm = () => { alert.hidden = true; confirmSlot.replaceChildren(); };
 
@@ -658,7 +736,7 @@ async function billView(kind, id) {
           },
         }, `Cancel ${noun}`),
         h('button', { class: 'btn', type: 'button', onclick: () => confirmSlot.replaceChildren() }, `Keep ${noun}`))));
-    confirmSlot.querySelector('button').focus();
+    confirmSlot.querySelectorAll('button').forEach((b, i, all) => { if (i === all.length - 1) b.focus(); });
   };
 
   return page(title, { back },
@@ -1043,10 +1121,16 @@ function paymentCell(entry, customer) {
         },
       }, `Delete ${noun}`), ' ',
       h('button', { class: 'btn small', type: 'button', onclick: idle }, `Keep ${noun}`));
-    cell.querySelector('button').focus();
+    cell.querySelectorAll('button').forEach((b, i, all) => { if (i === all.length - 1) b.focus(); });
   };
   idle();
   return cell;
+}
+
+// "Owes you ₹x", or the other way round when the balance has gone negative.
+function balanceText(balance, customer) {
+  if (balance < 0) return customer ? `In credit (paid in advance) ${money(-balance)}` : `They owe you ${money(-balance)}`;
+  return `${customer ? 'Owes you' : 'You owe'} ${money(balance)}`;
 }
 
 async function partyView(id) {
@@ -1055,22 +1139,32 @@ async function partyView(id) {
   const cell = (value, num) => h('td', { class: num && 'num' }, value);
   return page(party.name, { back: [`parties/${party.type}`, plural[party.type]], action: link('Edit', `parties/${id}/edit`) },
     h('div', { class: 'stats' }, h('div', { class: 'stat' },
-      h('span', null, customer ? 'Owes you' : 'You owe'), h('b', null, money(balance))),
+      h('span', null, balance < 0 ? (customer ? 'In credit (paid in advance)' : 'They owe you') : customer ? 'Owes you' : 'You owe'),
+      h('b', null, money(Math.abs(balance)))),
     customer && party.credit_limit > 0 && h('div', { class: 'stat' },
       h('span', null, 'Credit limit'), h('b', null, money(party.credit_limit)))),
     h('div', { class: 'actions' },
       link(customer ? 'Record receipt' : 'Record payment', `payments/new?party=${id}`, 'btn primary'),
       customer ? link('New sale', 'sales/new') : link('Add purchase', 'purchases/new')),
     h('h2', null, 'Ledger'),
+    // On phones the five columns fold into two, so the balance is never off-screen.
     h('div', { class: 'scroll' }, h('table', null,
-      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Date'), h('th', { scope: 'col' }, 'Details'),
-        h('th', { class: 'num', scope: 'col' }, customer ? 'Billed' : 'Purchased'),
-        h('th', { class: 'num', scope: 'col' }, customer ? 'Received' : 'Paid'), h('th', { class: 'num', scope: 'col' }, 'Balance'))),
+      h('thead', null, h('tr', null, h('th', { class: 'wide-only', scope: 'col' }, 'Date'), h('th', { scope: 'col' }, 'Details'),
+        h('th', { class: 'num wide-only', scope: 'col' }, customer ? 'Billed' : 'Purchased'),
+        h('th', { class: 'num wide-only', scope: 'col' }, customer ? 'Received' : 'Paid'),
+        h('th', { class: 'num wide-only', scope: 'col' }, 'Balance'),
+        h('th', { class: 'num narrow-only', scope: 'col' }, 'Amount'))),
       h('tbody', null,
-        h('tr', null, cell(''), cell('Opening balance'), cell(''), cell(''), cell(money(opening), true)),
-        entries.map(e => h('tr', null, cell(h('span', { class: 'num' }, showDate(e.date))),
-          cell(e.link ? h('a', { href: `#/${e.link}` }, e.detail) : e.payment_id && isAdmin() ? paymentCell(e, customer) : e.detail),
-          cell(e.debit ? money(e.debit) : '', true), cell(e.credit ? money(e.credit) : '', true), cell(money(e.balance), true)))))));
+        h('tr', null, h('td', { class: 'wide-only' }), cell('Opening balance'), h('td', { class: 'wide-only' }), h('td', { class: 'wide-only' }),
+          h('td', { class: 'num wide-only' }, money(opening)), h('td', { class: 'num narrow-only' }, money(opening))),
+        entries.map(e => h('tr', null, h('td', { class: 'wide-only' }, h('span', { class: 'num' }, showDate(e.date))),
+          h('td', { class: 'wrap' },
+            e.link ? h('a', { class: 'fill', href: `#/${e.link}` }, e.detail) : e.payment_id && isAdmin() ? paymentCell(e, customer) : e.detail,
+            h('small', { class: 'block narrow-only' }, showDate(e.date))),
+          h('td', { class: 'num wide-only' }, e.debit ? money(e.debit) : ''), h('td', { class: 'num wide-only' }, e.credit ? money(e.credit) : ''),
+          h('td', { class: 'num wide-only' }, money(e.balance)),
+          h('td', { class: 'num narrow-only' }, e.debit ? `+ ${money(e.debit)}` : `− ${money(e.credit)}`,
+            h('small', { class: 'block' }, `Balance ${money(e.balance)}`))))))));
 }
 
 async function partyForm(id, query) {
@@ -1110,6 +1204,7 @@ async function paymentForm(query) {
   return page(receipt ? 'Record receipt' : 'Record payment', { back: party ? [`parties/${party.id}`, party.name] : ['more', 'More'] },
     form(receipt ? 'Save receipt' : 'Save payment', async data => {
       if (!party) throw new ApiError(`Choose a ${type} first.`);
+      if (!(Number(data.amount) > 0)) throw new ApiError('Enter an amount more than 0.');
       await api('POST', '/payments', { ...data, party_id: party.id, client_ref: ref });
       go(`parties/${party.id}`);
     },
@@ -1171,7 +1266,7 @@ async function expensesList() {
           }, 'Delete expense'),
           h('button', { class: 'btn', type: 'button', onclick: () => { confirm.remove(); remove.focus(); } }, 'Keep expense')));
       box.replaceChildren(box.firstChild, confirm);
-      confirm.querySelector('button').focus();
+      confirm.querySelectorAll('button').forEach((b, i, all) => { if (i === all.length - 1) b.focus(); });
     };
     return box;
   };
@@ -1358,7 +1453,14 @@ async function lowStock() {
 async function reports(query) {
   const from = query.get('from') || `${todayIso().slice(0, 8)}01`;
   const to = query.get('to') || todayIso();
-  const s = await api('GET', `/reports/summary?from=${from}&to=${to}`);
+  let s = null;
+  let problem = null;
+  try {
+    s = await api('GET', `/reports/summary?from=${from}&to=${to}`);
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err;
+    problem = err.message;
+  }
   const stat = (label, value, sub) => h('div', { class: 'stat' }, h('span', null, label), h('b', null, value), sub && h('span', null, sub));
   const th = (label, num) => h('th', { class: num && 'num', scope: 'col' }, label);
   const td = (value, num) => h('td', { class: num && 'num' }, value);
@@ -1370,6 +1472,7 @@ async function reports(query) {
     field('From', input('from', { type: 'date', value: from, required: true })),
     field('To', input('to', { type: 'date', value: to, required: true }))),
   h('button', { class: 'btn', type: 'submit' }, 'Show report'));
+  if (problem) return page('Reports', { back: ['more', 'More'] }, picker_, h('p', { class: 'alert', role: 'alert' }, problem));
   return page('Reports', { back: ['more', 'More'] },
     picker_,
     h('h2', null, `${showDate(s.from)} to ${showDate(s.to)}`),
@@ -1514,7 +1617,7 @@ async function render() {
     if (!(err instanceof ApiError)) console.error(err);
     view = page('Couldn’t load this page', {},
       empty(err instanceof ApiError ? err.message : 'Something went wrong.',
-        h('button', { class: 'btn primary', type: 'button', onclick: render }, 'Try again')));
+        h('div', { class: 'actions centre' }, h('button', { class: 'btn primary', type: 'button', onclick: render }, 'Try again'), link('Go to home', ''))));
   }
   if (mine !== renderSeq || !main) return;
   for (const a of nav.querySelectorAll('a')) {
@@ -1522,6 +1625,10 @@ async function render() {
   }
   main.replaceChildren(view);
   window.scrollTo(0, 0);
+  // Tell screen-reader and keyboard users that the page changed.
+  const heading = main.querySelector('h1');
+  document.title = heading ? `${heading.textContent} · Pharma ERP` : 'Pharma ERP';
+  heading?.focus({ preventScroll: true });
 }
 
 async function boot() {
@@ -1536,10 +1643,11 @@ async function boot() {
   }
   me = session.user;
   if (!session.signedIn) return authScreen(session);
-  main = h('main');
+  main = h('main', { id: 'main' });
   nav = h('nav', { class: 'tabs', 'aria-label': 'Main' }, h('span', { class: 'brand' }, 'Pharma ERP'),
     TABS.map(([path, label, tab]) => { const a = h('a', { href: `#/${path}` }, label); a.dataset.tab = tab; return a; }));
-  root.replaceChildren(h('div', { class: 'shell' }, nav, main));
+  root.replaceChildren(h('a', { class: 'skip', href: '#main', onclick: e => { e.preventDefault(); main.querySelector('h1')?.focus(); } }, 'Skip to content'),
+    h('div', { class: 'shell' }, nav, main));
   render();
 }
 

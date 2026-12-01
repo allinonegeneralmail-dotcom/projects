@@ -21,7 +21,7 @@ async function start() {
     try { json = JSON.parse(textBody); } catch { /* a CSV download */ }
     return { status: res.status, json, text: textBody, headers: res.headers };
   };
-  await call('POST', '/api/setup', { password: 'correct horse', username: 'owner', name: 'Owner', company: { name: 'Demo' } });
+  await call('POST', '/api/setup', { password: 'correct horse', username: 'owner', name: 'Owner', company: { name: 'Demo', state: 'Telangana' } });
   return { call, swap: next => { const old = cookie; cookie = next; return old; }, stop: () => new Promise(resolve => server.close(resolve)) };
 }
 

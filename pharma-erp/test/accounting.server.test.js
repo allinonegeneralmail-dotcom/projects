@@ -26,7 +26,7 @@ test('anyone signed in can record and list expenses; only an admin can delete on
   const app = await start();
   try {
     assert.equal((await app.call('GET', '/api/expenses')).status, 401);
-    await app.call('POST', '/api/setup', { password: 'correct horse', username: 'owner', name: 'Owner', company: { name: 'Demo' } });
+    await app.call('POST', '/api/setup', { password: 'correct horse', username: 'owner', name: 'Owner', company: { name: 'Demo', state: 'Telangana' } });
     await app.call('POST', '/api/users', { username: 'ravi', name: 'Ravi', role: 'staff', password: 'ravi-password' });
 
     assert.equal((await app.call('GET', '/api/expenses/categories')).json.includes('Rent'), true);

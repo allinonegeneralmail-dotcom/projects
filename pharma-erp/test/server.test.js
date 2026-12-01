@@ -98,7 +98,7 @@ test('static files are served and path traversal is refused', async () => {
 test('repeated wrong passwords are locked out', async () => {
   const app = await start();
   try {
-    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo' } });
+    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo', state: 'Telangana' } });
     app.forget();
     for (let i = 0; i < 5; i++) assert.equal((await app.call('POST', '/api/login', { username: 'admin', password: 'nope nope' })).status, 401);
     assert.equal((await app.call('POST', '/api/login', { username: 'admin', password: 'correct horse' })).status, 429);
@@ -110,7 +110,7 @@ test('repeated wrong passwords are locked out', async () => {
 test('staff are kept out of admin actions; deactivating a user ends their session', async () => {
   const app = await start();
   try {
-    await app.call('POST', '/api/setup', { password: 'correct horse', username: 'owner', name: 'Owner', company: { name: 'Demo' } });
+    await app.call('POST', '/api/setup', { password: 'correct horse', username: 'owner', name: 'Owner', company: { name: 'Demo', state: 'Telangana' } });
     assert.equal((await app.call('GET', '/api/session')).json.user.role, 'admin');
     assert.equal((await app.call('POST', '/api/users', { username: 'ravi', name: 'Ravi', role: 'staff', password: 'short' })).status, 422);
     const ravi = (await app.call('POST', '/api/users', { username: 'ravi', name: 'Ravi', role: 'staff', password: 'ravi-password' })).json;
@@ -142,7 +142,7 @@ test('staff are kept out of admin actions; deactivating a user ends their sessio
 test('register CSV downloads and neutralises formula cells', async () => {
   const app = await start();
   try {
-    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo' } });
+    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo', state: 'Telangana' } });
     const supplier = (await app.call('POST', '/api/parties', { type: 'supplier', name: 'Acme' })).json;
     const customer = (await app.call('POST', '/api/parties', { type: 'customer', name: '=HYPERLINK("x"), Evil' })).json;
     const item = (await app.call('POST', '/api/items', { name: 'Item A', gst_rate: 5 })).json;
@@ -168,14 +168,14 @@ test('a setup request parked before setup cannot create a second admin afterward
   const { port } = server.address();
   try {
     const { request } = await import('node:http');
-    const late = JSON.stringify({ password: 'attacker-pass', username: 'backdoor', company: { name: 'Pwned' } });
+    const late = JSON.stringify({ password: 'attacker-pass', username: 'backdoor', company: { name: 'Pwned', state: 'Telangana' } });
     const parked = request({ port, host: '127.0.0.1', path: '/api/setup', method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(late) } });
     parked.flushHeaders();
     await new Promise(resolve => setTimeout(resolve, 50));
     const first = await fetch(`http://127.0.0.1:${port}/api/setup`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: 'correct horse', company: { name: 'Real' } }),
+      body: JSON.stringify({ password: 'correct horse', company: { name: 'Real', state: 'Telangana' } }),
     });
     assert.equal(first.status, 200);
     const status = await new Promise(resolve => { parked.on('response', res => { res.resume(); resolve(res.statusCode); }); parked.end(late); });
@@ -197,9 +197,9 @@ test('setup from another device needs the setup code', async () => {
     // A forwarded request is treated as coming from another device.
     const remote = { 'X-Forwarded-For': '203.0.113.9' };
     assert.equal((await (await fetch(`${base}/api/session`, { headers: remote })).json()).needsSetupCode, true);
-    assert.equal((await post({ password: 'correct horse', company: { name: 'X' } }, remote)).status, 403);
-    assert.equal((await post({ password: 'correct horse', company: { name: 'X' }, setup_code: '000000' }, remote)).status, 403);
-    assert.equal((await post({ password: 'correct horse', company: { name: 'X' }, setup_code: '123456' }, remote)).status, 200);
+    assert.equal((await post({ password: 'correct horse', company: { name: 'X', state: 'Telangana' } }, remote)).status, 403);
+    assert.equal((await post({ password: 'correct horse', company: { name: 'X', state: 'Telangana' }, setup_code: '000000' }, remote)).status, 403);
+    assert.equal((await post({ password: 'correct horse', company: { name: 'X', state: 'Telangana' }, setup_code: '123456' }, remote)).status, 200);
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
@@ -208,7 +208,7 @@ test('setup from another device needs the setup code', async () => {
 test('sign-in throttling: bursts are counted, and one user cannot reset another user’s count', async () => {
   const app = await start();
   try {
-    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo' } });
+    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo', state: 'Telangana' } });
     await app.call('POST', '/api/users', { username: 'ravi', name: 'Ravi', role: 'staff', password: 'ravi-password' });
     app.forget();
     // Eight simultaneous wrong guesses: at most five may be judged.
@@ -227,7 +227,7 @@ test('sign-in throttling: bursts are counted, and one user cannot reset another 
 test('changing your password signs out your other devices; admins cannot skip the current-password check', async () => {
   const app = await start();
   try {
-    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo' } });
+    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo', state: 'Telangana' } });
     const tablet = app.swap('');
     await app.call('POST', '/api/login', { username: 'admin', password: 'correct horse' });
     const me = (await app.call('GET', '/api/session')).json.user;
@@ -244,7 +244,7 @@ test('changing your password signs out your other devices; admins cannot skip th
 test('requests from other sites, unknown host names and malformed addresses are refused', async () => {
   const app = await start();
   try {
-    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo' } });
+    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo', state: 'Telangana' } });
     assert.equal((await app.call('POST', '/api/logout', null)).status, 415, 'a change without a JSON body type');
     assert.equal((await app.raw('POST', '/api/logout', { 'Content-Type': 'application/json', Origin: 'http://evil.example' }, '{}')).status, 403);
     assert.equal((await app.raw('POST', '/api/logout', { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' }, '{}')).status, 403);

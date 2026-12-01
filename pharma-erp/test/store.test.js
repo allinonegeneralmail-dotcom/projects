@@ -325,3 +325,9 @@ test('low stock lists items at or under their reorder level', () => {
   assert.equal(store.getItem(item.id).scheme_free, 1);
   assert.equal(store.dashboard(NOW).lowStock, 2);
 });
+
+test('the business must have a state, because it decides the kind of GST', () => {
+  const store = openStore();
+  assert.throws(() => store.saveCompany({ name: 'No State Traders' }), /Choose your state/);
+  assert.equal(store.saveCompany({ name: 'Ok Traders', state: 'Kerala' }).state, 'Kerala');
+});
