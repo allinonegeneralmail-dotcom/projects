@@ -66,6 +66,12 @@ CREATE TABLE IF NOT EXISTS payments (
   date TEXT NOT NULL, amount REAL NOT NULL CHECK (amount > 0),
   mode TEXT NOT NULL DEFAULT 'cash', note TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS expenses (
+  id INTEGER PRIMARY KEY, date TEXT NOT NULL, category TEXT NOT NULL,
+  amount REAL NOT NULL CHECK (amount > 0),
+  mode TEXT NOT NULL DEFAULT 'cash', note TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS expenses_date ON expenses(date);
 CREATE TABLE IF NOT EXISTS returns (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('sale','purchase')),
   note_no TEXT NOT NULL UNIQUE, party_id INTEGER NOT NULL REFERENCES parties(id),
@@ -557,6 +563,104 @@ export function openStore(path = ':memory:') {
         p.id, isoDate(input.date), number(input.amount, 'Amount', { min: 0.01 }), mode, text(input.note, 'Note'));
       return get('SELECT * FROM payments WHERE id = ?', Number(lastInsertRowid));
     },
+
+    // ── accounting ── (expenses, cash and bank book, day book, profit and loss)
+    expenseCategories: () => ['Rent', 'Salaries', 'Electricity', 'Transport', 'Phone and internet', 'Repairs', 'Stationery', 'Bank charges', 'Other'],
+    createExpense(input) {
+      const category = text(input.category, 'Category', { max: 40 });
+      if (!this.expenseCategories().includes(category)) throw new ValidationError('Choose an expense category.');
+      const mode = text(input.mode, 'Mode', { max: 20 }) || 'cash';
+      if (!['cash', 'bank', 'upi', 'cheque'].includes(mode)) throw new ValidationError('Choose a payment mode.');
+      const { lastInsertRowid } = run('INSERT INTO expenses (date, category, amount, mode, note) VALUES (?, ?, ?, ?, ?)',
+        isoDate(input.date), category, number(input.amount, 'Amount', { min: 0.01 }), mode, text(input.note, 'Note'));
+      return get('SELECT * FROM expenses WHERE id = ?', Number(lastInsertRowid));
+    },
+    listExpenses() {
+      return all('SELECT * FROM expenses ORDER BY date DESC, id DESC LIMIT 200');
+    },
+    deleteExpense(id) {
+      const { changes } = run('DELETE FROM expenses WHERE id = ?', number(id, 'Expense', { integer: true }));
+      if (!changes) throw new ValidationError('Expense not found. It may already have been deleted.');
+      return { ok: true };
+    },
+
+    // Money movements of one account with a running balance. 'cash' is mode cash;
+    // 'bank' is every other mode (UPI, bank transfer, cheque). Receipts from customers
+    // come in; payments to suppliers and expenses go out. The opening balance is the
+    // net of everything before the period. Within a day, money in is listed first.
+    cashBook(account, from, to) {
+      if (account !== 'cash' && account !== 'bank') throw new ValidationError('Account must be cash or bank.');
+      const [a, b] = range(from, to);
+      const modes = account === 'cash' ? "= 'cash'" : "<> 'cash'";
+      const movements = `
+        SELECT m.date, CASE WHEN p.type = 'customer' THEN 'receipt' ELSE 'payment' END AS type,
+               CASE WHEN p.type = 'customer' THEN 'Receipt from ' ELSE 'Payment to ' END || p.name AS detail,
+               m.mode, m.note, CASE WHEN p.type = 'customer' THEN m.amount ELSE 0 END AS received,
+               CASE WHEN p.type = 'customer' THEN 0 ELSE m.amount END AS paid, 'parties/' || p.id AS link, m.id
+        FROM payments m JOIN parties p ON p.id = m.party_id WHERE m.mode ${modes}
+        UNION ALL
+        SELECT date, 'expense', 'Expense: ' || category, mode, note, 0, amount, NULL, id FROM expenses WHERE mode ${modes}`;
+      const opening = round2(get(`SELECT SUM(received - paid) AS v FROM (${movements}) WHERE date < ?`, a).v ?? 0);
+      let balance = opening;
+      const entries = all(`SELECT * FROM (${movements}) WHERE date BETWEEN ? AND ?
+                           ORDER BY date, paid > 0, type = 'expense', id`, a, b)
+        .map(({ id, ...entry }) => ({ ...entry, balance: (balance = round2(balance + entry.received - entry.paid)) }));
+      return {
+        account, from: a, to: b, opening, entries,
+        received: round2(entries.reduce((s, e) => s + e.received, 0)),
+        paid: round2(entries.reduce((s, e) => s + e.paid, 0)),
+        closing: balance,
+      };
+    },
+
+    // Everything recorded on one day, cancelled bills left out. Bills and notes link to
+    // their document; receipts and payments link to the party's ledger.
+    dayBook(date) {
+      const day = isoDate(date);
+      const entries = all(`
+        SELECT 'sale' AS type, p.name AS title, s.invoice_no AS number, NULL AS mode, '' AS note,
+               s.total AS amount, 'sales/' || s.id AS link, 1 AS seq, s.id
+        FROM sales s JOIN parties p ON p.id = s.customer_id WHERE s.cancelled = 0 AND s.date = ?1
+        UNION ALL
+        SELECT 'purchase', p.name, pu.bill_no, NULL, '', pu.total, 'purchases/' || pu.id, 2, pu.id
+        FROM purchases pu JOIN parties p ON p.id = pu.supplier_id WHERE pu.cancelled = 0 AND pu.date = ?1
+        UNION ALL
+        SELECT CASE WHEN r.kind = 'sale' THEN 'sales_return' ELSE 'purchase_return' END, p.name, r.note_no, NULL, r.reason,
+               r.total, 'returns/' || r.id, CASE WHEN r.kind = 'sale' THEN 3 ELSE 4 END, r.id
+        FROM returns r JOIN parties p ON p.id = r.party_id WHERE r.date = ?1
+        UNION ALL
+        SELECT CASE WHEN p.type = 'customer' THEN 'receipt' ELSE 'payment' END, p.name, NULL, m.mode, m.note,
+               m.amount, 'parties/' || p.id, CASE WHEN p.type = 'customer' THEN 5 ELSE 6 END, m.id
+        FROM payments m JOIN parties p ON p.id = m.party_id WHERE m.date = ?1
+        UNION ALL
+        SELECT 'expense', category, NULL, mode, note, amount, NULL, 7, id FROM expenses WHERE date = ?1
+        ORDER BY seq, id`, day).map(({ seq, id, ...entry }) => entry);
+      const totals = { sale: 0, purchase: 0, sales_return: 0, purchase_return: 0, receipt: 0, payment: 0, expense: 0 };
+      for (const entry of entries) totals[entry.type] = round2(totals[entry.type] + entry.amount);
+      return { date: day, entries, totals };
+    },
+
+    // Sales figures and gross profit come from summary(), so each has one definition;
+    // cost of goods sold is the difference between net sales and gross profit.
+    // Expenses are listed in the order the categories are offered.
+    profitAndLoss(from, to) {
+      const s = this.summary(from, to);
+      const netSales = round2(s.sales.taxable - s.salesReturns.taxable);
+      const order = this.expenseCategories();
+      const rank = category => order.indexOf(category) + 1 || order.length + 1;
+      const expenses = all(`SELECT category, SUM(amount) AS amount FROM expenses
+                            WHERE date BETWEEN ? AND ? GROUP BY category ORDER BY category`, s.from, s.to)
+        .map(r => ({ category: r.category, amount: round2(r.amount) }))
+        .sort((x, y) => rank(x.category) - rank(y.category));
+      const totalExpenses = round2(expenses.reduce((sum, e) => sum + e.amount, 0));
+      return {
+        from: s.from, to: s.to,
+        sales: s.sales.taxable, salesReturns: s.salesReturns.taxable, netSales,
+        costOfGoods: round2(netSales - s.grossProfit), grossProfit: s.grossProfit,
+        expenses, totalExpenses, netProfit: round2(s.grossProfit - totalExpenses),
+      };
+    },
+    // ── end accounting ──
 
     // ── reports ──
     stockReport(q = '') {
