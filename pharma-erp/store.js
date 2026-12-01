@@ -61,6 +61,20 @@ CREATE TABLE IF NOT EXISTS sale_lines (
   qty INTEGER NOT NULL, free INTEGER NOT NULL, rate REAL NOT NULL, disc REAL NOT NULL,
   gst_rate REAL NOT NULL, taxable REAL NOT NULL, tax REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sales_orders (
+  id INTEGER PRIMARY KEY, order_no TEXT NOT NULL UNIQUE,
+  customer_id INTEGER NOT NULL REFERENCES parties(id), date TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '', taken_by INTEGER NOT NULL REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','invoiced','cancelled')),
+  sale_id INTEGER REFERENCES sales(id)
+);
+CREATE TABLE IF NOT EXISTS sales_order_lines (
+  id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES sales_orders(id),
+  item_id INTEGER NOT NULL REFERENCES items(id), qty INTEGER NOT NULL CHECK (qty > 0),
+  supplied INTEGER NOT NULL DEFAULT 0, free INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (order_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS sales_orders_status ON sales_orders(status);
 CREATE TABLE IF NOT EXISTS payments (
   id INTEGER PRIMARY KEY, party_id INTEGER NOT NULL REFERENCES parties(id),
   date TEXT NOT NULL, amount REAL NOT NULL CHECK (amount > 0),
@@ -164,8 +178,12 @@ export function openStore(path = ':memory:') {
   const get = (sql, ...params) => db.prepare(sql).get(...params);
   const run = (sql, ...params) => db.prepare(sql).run(...params);
 
+  // A transaction started inside another joins it, so one failure undoes all of it.
+  let inTransaction = false;
   function transaction(work) {
+    if (inTransaction) return work();
     db.exec('BEGIN IMMEDIATE');
+    inTransaction = true;
     try {
       const result = work();
       db.exec('COMMIT');
@@ -173,6 +191,8 @@ export function openStore(path = ':memory:') {
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
+    } finally {
+      inTransaction = false;
     }
   }
 
@@ -453,6 +473,127 @@ export function openStore(path = ':memory:') {
                     FROM sale_lines l JOIN items i ON i.id = l.item_id JOIN batches b ON b.id = l.batch_id
                     WHERE l.sale_id = ? ORDER BY l.id`, sale.id),
       };
+    },
+
+    // ── sales orders ── (taken at the customer's shop without batches; the office invoices them later)
+    createOrder(input, userId) {
+      const customer = party(input.customer_id, 'customer');
+      const date = isoDate(input.date);
+      const note = text(input.note, 'Note', { max: 500 });
+      const user = this.getUser(number(userId, 'User', { integer: true }));
+      if (!user) throw new ValidationError('User not found.');
+      return transaction(() => {
+        const wanted = new Map(); // item id → quantity; an item entered twice adds up
+        lines(input.lines).forEach((line, index) => {
+          const it = item(line.item_id);
+          const qty = number(line.qty, `Line ${index + 1} quantity`, { min: 1, max: 1e6, integer: true });
+          wanted.set(it.id, (wanted.get(it.id) ?? 0) + qty);
+        });
+        const next = get('SELECT COALESCE(MAX(id), 0) + 1 AS n FROM sales_orders').n;
+        const { lastInsertRowid } = run(
+          'INSERT INTO sales_orders (order_no, customer_id, date, note, taken_by) VALUES (?, ?, ?, ?, ?)',
+          `SO-${String(next).padStart(5, '0')}`, customer.id, date, note, user.id);
+        const orderId = Number(lastInsertRowid);
+        for (const [itemId, qty] of wanted) {
+          run('INSERT INTO sales_order_lines (order_id, item_id, qty) VALUES (?, ?, ?)', orderId, itemId, qty);
+        }
+        return this.getOrder(orderId);
+      });
+    },
+    // Pending orders first, then newest first.
+    listOrders(status = '') {
+      if (status && !['pending', 'invoiced', 'cancelled'].includes(status)) {
+        throw new ValidationError('Order status must be pending, invoiced or cancelled.');
+      }
+      return all(`SELECT o.id, o.order_no, o.date, o.status, o.sale_id, p.name AS party, u.name AS taken_by_name,
+                         (SELECT COUNT(*) FROM sales_order_lines WHERE order_id = o.id) AS lines
+                  FROM sales_orders o JOIN parties p ON p.id = o.customer_id JOIN users u ON u.id = o.taken_by
+                  WHERE ? IN ('', o.status)
+                  ORDER BY o.status != 'pending', o.date DESC, o.id DESC LIMIT 200`, status);
+    },
+    // What each order line can draw from stock right now: earliest expiry first (FEFO),
+    // expired batches left out, the item's scheme free goods on top of what is billed.
+    // When stock is short, as much as possible is billed while still giving the scheme.
+    planOrder(orderLines, now = new Date()) {
+      return orderLines.map(line => {
+        const it = item(line.item_id);
+        const batches = all('SELECT id, qty FROM batches WHERE item_id = ? AND qty > 0 AND expiry >= ? ORDER BY expiry, id',
+          it.id, monthOf(now));
+        const stock = batches.reduce((sum, b) => sum + b.qty, 0);
+        const freeFor = qty => (it.scheme_qty > 0 && it.scheme_free > 0 ? Math.floor(qty / it.scheme_qty) * it.scheme_free : 0);
+        let supply = 0;
+        for (let high = Math.min(line.qty, stock); supply < high;) {
+          const middle = Math.ceil((supply + high) / 2);
+          if (middle + freeFor(middle) <= stock) supply = middle; else high = middle - 1;
+        }
+        const picks = [];
+        let billed = supply;
+        let free = freeFor(supply);
+        for (const b of batches) {
+          const qty = Math.min(billed, b.qty);
+          const extra = Math.min(free, b.qty - qty);
+          if (qty + extra > 0) picks.push({ batch_id: b.id, qty, free: extra });
+          billed -= qty;
+          free -= extra;
+        }
+        return { ...line, stock, supply, free: freeFor(supply), short: line.qty - supply, picks };
+      });
+    },
+    // Lines carry `stock` (sellable now) and `supply`, `free`, `short`: what an invoice
+    // would cover while the order is pending, what it did cover once invoiced.
+    getOrder(id, now = new Date()) {
+      const order = get(`SELECT o.*, u.name AS taken_by_name, s.invoice_no, s.cancelled AS sale_cancelled
+                         FROM sales_orders o JOIN users u ON u.id = o.taken_by LEFT JOIN sales s ON s.id = o.sale_id
+                         WHERE o.id = ?`, number(id, 'Order', { integer: true }));
+      if (!order) return null;
+      const rows = all(`SELECT l.id, l.item_id, l.qty, l.supplied, l.free AS given, i.name AS item, i.pack
+                        FROM sales_order_lines l JOIN items i ON i.id = l.item_id WHERE l.order_id = ? ORDER BY l.id`, order.id);
+      return {
+        ...order,
+        party: party(order.customer_id),
+        lines: this.planOrder(rows, now).map(({ picks, supplied, given, ...line }) => (order.status === 'pending' ? line
+          : { ...line, supply: supplied, free: given, short: order.status === 'invoiced' ? line.qty - supplied : 0 })),
+      };
+    },
+    // One transaction: the batches are picked here, createSale() applies its own rules
+    // to them (expiry, stock, rates, GST), and the order is tied to the invoice it made.
+    invoiceOrder(id, input = {}, now = new Date()) {
+      return transaction(() => {
+        const order = this.getOrder(id, now);
+        if (!order) throw new ValidationError('Order not found.');
+        if (order.status === 'invoiced') {
+          throw new ValidationError(`This order was already invoiced as ${order.invoice_no}. Open that invoice instead of creating another.`);
+        }
+        if (order.status === 'cancelled') throw new ValidationError('This order was cancelled, so it can’t be invoiced. Take a new order instead.');
+        const plan = this.planOrder(order.lines, now);
+        const picks = plan.flatMap(line => line.picks);
+        if (!picks.length) {
+          throw new ValidationError('None of the items on this order are in stock, so no invoice was created and the order is still pending. Add a purchase to bring stock in, then create the invoice again.');
+        }
+        const sale = this.createSale({
+          customer_id: order.customer_id, date: input.date || now.toISOString().slice(0, 10), lines: picks,
+        }, now);
+        for (const line of plan) run('UPDATE sales_order_lines SET supplied = ?, free = ? WHERE id = ?', line.supply, line.free, line.id);
+        run("UPDATE sales_orders SET status = 'invoiced', sale_id = ? WHERE id = ?", sale.id, order.id);
+        return {
+          order: this.getOrder(order.id, now), sale,
+          shortages: plan.filter(line => line.short > 0).map(line => ({
+            item_id: line.item_id, item: line.item, ordered: line.qty, supplied: line.supply, free: line.free, short: line.short,
+          })),
+        };
+      });
+    },
+    cancelOrder(id) {
+      return transaction(() => {
+        const order = this.getOrder(id);
+        if (!order) throw new ValidationError('Order not found.');
+        if (order.status === 'cancelled') throw new ValidationError('This order is already cancelled.');
+        if (order.status === 'invoiced') {
+          throw new ValidationError(`This order was already invoiced as ${order.invoice_no}, so it can’t be cancelled.`);
+        }
+        run("UPDATE sales_orders SET status = 'cancelled' WHERE id = ?", order.id);
+        return this.getOrder(order.id);
+      });
     },
 
     // Cancelling keeps the bill for the record, reverses its stock movement and

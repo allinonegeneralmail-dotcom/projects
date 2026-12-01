@@ -140,6 +140,12 @@ export function createApp(store) {
     ['GET', '/api/sales/:id', c => found(store.getSale(c.params.id))],
     ['POST', '/api/sales/:id/cancel', c => store.cancelSale(c.params.id), 'admin'],
 
+    ['GET', '/api/orders', c => store.listOrders(c.query.get('status') ?? '')],
+    ['POST', '/api/orders', async c => store.createOrder(await c.body(), c.user.id)],
+    ['GET', '/api/orders/:id', c => found(store.getOrder(c.params.id))],
+    ['POST', '/api/orders/:id/invoice', async c => store.invoiceOrder(c.params.id, await c.body())],
+    ['POST', '/api/orders/:id/cancel', c => store.cancelOrder(c.params.id)],
+
     ['GET', '/api/returns', () => store.listReturns()],
     ['POST', '/api/returns', async c => store.createReturn(await c.body())],
     ['GET', '/api/returns/:id', c => found(store.getReturn(c.params.id))],
