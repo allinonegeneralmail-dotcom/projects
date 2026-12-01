@@ -1,1 +1,5 @@
+data.db*
+backups/
+node_modules/
+*.log
 .claude/worktrees/
