@@ -279,6 +279,18 @@ th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--lin
 th { color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
 tr:last-child td { border-bottom: 0; }
 td.num, th.num { text-align: right; }
+/* ── accounting ── */
+/* A link that fills its table cell, so the whole cell is a 44px touch target. */
+td a.fill { display: block; min-height: 44px; margin: -8px -12px; padding: 8px 12px; }
+td a.fill small { display: inline-block; }
+/* Long names may break mid-word rather than push the amounts out of view. */
+td.wrap { overflow-wrap: anywhere; }
+/* The cash book folds its columns into two on phones, so nothing is scrolled sideways to be read. */
+@media (max-width: 599px) { .wide-only { display: none; } }
+@media (min-width: 600px) { .narrow-only { display: none; } }
+/* Date inputs side by side must be able to shrink to their half of a narrow panel. */
+.grid2 input[type="date"] { min-width: 0; }
+/* ── end accounting ── */
 
 .totals { display: grid; gap: 4px; margin: 16px 0 0 auto; max-width: 320px; }
 .totals div { display: flex; justify-content: space-between; gap: 16px; }

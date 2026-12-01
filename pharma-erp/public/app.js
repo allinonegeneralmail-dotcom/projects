@@ -891,6 +891,206 @@ async function paymentForm(query) {
     field('Note', input('note', { placeholder: 'Cheque no., reference…' }))));
 }
 
+// ── accounting ── (expenses, cash and bank book, day book, profit and loss)
+const MODES = [['cash', 'Cash'], ['upi', 'UPI'], ['bank', 'Bank transfer'], ['cheque', 'Cheque']];
+const modeLabel = mode => MODES.find(([value]) => value === mode)?.[1] ?? mode;
+const monthStart = () => `${todayIso().slice(0, 8)}01`;
+const periodQuery = (from, to) => `from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+
+// A refused report (say, dates the wrong way round) is shown beside the date
+// chooser instead of replacing the page, so the dates can be put right.
+async function loadReport(path) {
+  try {
+    return [await api('GET', path), null];
+  } catch (err) {
+    if (!(err instanceof ApiError)) throw err;
+    return [null, err.message];
+  }
+}
+
+function periodForm(path, from, to) {
+  return h('form', {
+    class: 'panel', onsubmit: e => { e.preventDefault(); const d = new FormData(e.target); go(`${path}?${periodQuery(d.get('from'), d.get('to'))}`); },
+  }, h('div', { class: 'grid2' },
+    field('From', input('from', { type: 'date', value: from, required: true })),
+    field('To', input('to', { type: 'date', value: to, required: true }))),
+  h('button', { class: 'btn', type: 'submit' }, 'Show period'));
+}
+
+async function expensesList() {
+  const expenses = await api('GET', '/expenses');
+  const entry = e => {
+    const named = `${e.category} expense of ${money(e.amount)} on ${showDate(e.date)}`;
+    const remove = h('button', { type: 'button', class: 'btn quiet danger', 'aria-label': `Delete ${named}`, onclick: () => ask() }, 'Delete');
+    const box = h('div', { class: 'stack' }, h('div', { class: 'row' },
+      h('div', null, h('strong', null, e.category),
+        h('small', null, [showDate(e.date), modeLabel(e.mode), e.note].filter(Boolean).join(' · '))),
+      h('div', { class: 'end' }, h('span', { class: 'num' }, money(e.amount)), isAdmin() && h('div', null, remove))));
+    const ask = () => {
+      const alert = h('p', { class: 'alert', role: 'alert', hidden: true });
+      const confirm = h('div', { class: 'panel stack', role: 'group', 'aria-label': 'Delete expense' },
+        h('p', null, `Delete the ${named}? It is taken out of the cash and bank book and the profit and loss. This can’t be undone.`),
+        alert,
+        h('div', { class: 'actions' },
+          h('button', {
+            class: 'btn danger', type: 'button',
+            onclick: async () => {
+              try { await api('DELETE', `/expenses/${e.id}`); render(); } catch (err) { alert.textContent = err.message; alert.hidden = false; }
+            },
+          }, 'Delete expense'),
+          h('button', { class: 'btn', type: 'button', onclick: () => { confirm.remove(); remove.focus(); } }, 'Keep expense')));
+      box.replaceChildren(box.firstChild, confirm);
+      confirm.querySelector('button').focus();
+    };
+    return box;
+  };
+  return page('Expenses', { back: ['more', 'More'], action: link('Add expense', 'expenses/new', 'btn primary') },
+    list(expenses, entry,
+      empty('No expenses yet. Rent, salaries, bills and other running costs are recorded here.', link('Add first expense', 'expenses/new', 'btn primary'))));
+}
+
+async function expenseForm() {
+  const categories = await api('GET', '/expenses/categories');
+  return page('Add expense', { back: ['expenses', 'Expenses'] },
+    form('Save expense', async data => {
+      await api('POST', '/expenses', data);
+      go('expenses');
+    },
+    h('div', { class: 'grid2' },
+      field('Amount (₹)', numberInput('amount', { required: true })),
+      field('Date', input('date', { type: 'date', value: todayIso(), required: true }))),
+    field('Category', h('select', { name: 'category', required: true },
+      h('option', { value: '' }, 'Choose a category'), categories.map(c => h('option', { value: c }, c)))),
+    field('Paid by', h('select', { name: 'mode' }, MODES.map(([v, l]) => h('option', { value: v }, l))),
+      'Cash shows in the cash book. UPI, bank transfer and cheque show in the bank book.'),
+    field('Note', input('note', { placeholder: 'What it was for, bill no.…' }))));
+}
+
+async function cashBook(account, query) {
+  const from = query.get('from') || monthStart();
+  const to = query.get('to') || todayIso();
+  const cash = account === 'cash';
+  const [book, problem] = await loadReport(`/reports/cash-book?account=${account}&${periodQuery(from, to)}`);
+  const stat = (label, value) => h('div', { class: 'stat' }, h('span', null, label), h('b', null, value));
+  // Wide screens get Date, In, Out and Balance columns. Phones get two: the details with
+  // the date under them, and one signed amount with the running balance under it, so
+  // nothing has to be scrolled sideways to be read.
+  const th = (label, cls) => h('th', { class: cls, scope: 'col' }, label);
+  const td = (value, cls) => h('td', { class: cls }, value);
+  const total = (label, value) => h('tr', null, td('', 'wide-only'), td(h('strong', null, label), 'wrap'), td('', 'wide-only'), td('', 'wide-only'),
+    td(h('strong', null, money(value)), 'num narrow-only'), td(h('strong', null, money(value)), 'num wide-only'));
+  const entry = e => {
+    const extra = [!cash && modeLabel(e.mode), e.note].filter(Boolean).join(' · ');
+    return h('tr', null, td(h('span', { class: 'num' }, showDate(e.date)), 'wide-only'),
+      td(h(e.link ? 'a' : 'div', { class: e.link && 'fill', href: e.link ? `#/${e.link}` : undefined }, e.detail,
+        h('div', null, h('small', null, h('span', { class: 'narrow-only' }, showDate(e.date), extra && ' · '), extra))), 'wrap'),
+      td(e.received ? money(e.received) : '', 'num wide-only'), td(e.paid ? money(e.paid) : '', 'num wide-only'),
+      td([e.received ? `+${money(e.received)}` : money(-e.paid), h('div', null, h('small', null, `Balance ${money(e.balance)}`))], 'num narrow-only'),
+      td(money(e.balance), 'num wide-only'));
+  };
+  return page(cash ? 'Cash book' : 'Bank book', {
+    back: ['more', 'More'],
+    action: link(cash ? 'View bank book' : 'View cash book', `books/${cash ? 'bank' : 'cash'}?${periodQuery(from, to)}`),
+  },
+    h('p', { class: 'muted' }, cash
+      ? 'Money received and paid in cash.'
+      : 'Money received and paid by UPI, bank transfer and cheque.'),
+    periodForm(`books/${account}`, from, to),
+    problem && h('p', { class: 'alert', role: 'alert' }, problem),
+    book && [
+      h('h2', null, `${showDate(book.from)} to ${showDate(book.to)}`),
+      h('div', { class: 'stats' },
+        stat('Opening balance', money(book.opening)), stat('Money in', money(book.received)),
+        stat('Money out', money(book.paid)), stat('Closing balance', money(book.closing))),
+      h('h2', null, 'Entries'),
+      book.entries.length ? [
+        h('p', { class: 'muted narrow-only' }, 'A plus is money in. A minus is money out.'),
+        h('div', { class: 'scroll' }, h('table', null,
+          h('thead', null, h('tr', null, th('Date', 'wide-only'), th('Details'), th('In', 'num wide-only'), th('Out', 'num wide-only'),
+            th('Amount', 'num narrow-only'), th('Balance', 'num wide-only'))),
+          h('tbody', null, total('Opening balance', book.opening), book.entries.map(entry), total('Closing balance', book.closing)))),
+      ]
+        : empty(`No ${cash ? 'cash' : 'bank'} entries in this period. Receipts from customers, payments to suppliers and expenses appear here once recorded.`,
+          link('Record receipt', 'payments/new?type=customer', 'btn primary')),
+    ]);
+}
+
+async function dayBook(query) {
+  const date = query.get('date') || todayIso();
+  const [book, problem] = await loadReport(`/reports/day-book?date=${encodeURIComponent(date)}`);
+  const shift = days => new Date(Date.parse(date) + days * 86400000).toISOString().slice(0, 10);
+  const paidBy = e => [modeLabel(e.mode), e.note].filter(Boolean).join(' · ');
+  const sections = [
+    ['sale', 'Sales', e => `Invoice ${e.number}`],
+    ['purchase', 'Purchases', e => `Bill ${e.number}`],
+    ['sales_return', 'Sales returns', e => [`Credit note ${e.number}`, e.note].filter(Boolean).join(' · ')],
+    ['purchase_return', 'Purchase returns', e => [`Debit note ${e.number}`, e.note].filter(Boolean).join(' · ')],
+    ['receipt', 'Receipts from customers', paidBy],
+    ['payment', 'Payments to suppliers', paidBy],
+    ['expense', 'Expenses', paidBy],
+  ];
+  return page('Day book', { back: ['more', 'More'] },
+    h('form', {
+      class: 'panel', onsubmit: e => { e.preventDefault(); go(`day-book?date=${encodeURIComponent(new FormData(e.target).get('date'))}`); },
+    }, field('Day', input('date', { type: 'date', value: date, required: true })),
+    h('button', { class: 'btn', type: 'submit' }, 'Show day')),
+    problem && h('p', { class: 'alert', role: 'alert' }, problem),
+    book && [
+      h('div', { class: 'actions' }, link('Go to previous day', `day-book?date=${shift(-1)}`), link('Go to next day', `day-book?date=${shift(1)}`)),
+      h('p', { class: 'muted' }, `${showDate(book.date)} · ${count(book.entries.length, 'entry', 'entries')}. Cancelled bills are left out.`),
+      book.entries.length
+        ? sections.map(([type, label, sub]) => {
+          const rows = book.entries.filter(e => e.type === type);
+          return rows.length > 0 && [
+            h('h2', null, `${label} · ${money(book.totals[type])}`),
+            list(rows, e => row(e.link, e.title, sub(e), money(e.amount))),
+          ];
+        })
+        : empty(`Nothing was recorded on ${showDate(book.date)}. Choose another day, or start a bill.`,
+          link('New sale', 'sales/new', 'btn primary')),
+    ]);
+}
+
+async function profitLoss(query) {
+  const from = query.get('from') || monthStart();
+  const to = query.get('to') || todayIso();
+  const [pl, problem] = await loadReport(`/reports/profit-loss?${periodQuery(from, to)}`);
+  const stat = (label, value) => h('div', { class: 'stat' }, h('span', null, label), h('b', null, value));
+  const line = (label, amount, strong) => h('tr', null,
+    h('td', null, strong ? h('strong', null, label) : label),
+    h('td', { class: 'num' }, strong ? h('strong', null, money(amount)) : money(amount)));
+  const net = pl && (pl.netProfit < 0 ? ['Net loss', -pl.netProfit] : ['Net profit', pl.netProfit]);
+  return page('Profit and loss', { back: ['more', 'More'] },
+    periodForm('profit-loss', from, to),
+    problem && h('p', { class: 'alert', role: 'alert' }, problem),
+    pl && [
+      h('h2', null, `${showDate(pl.from)} to ${showDate(pl.to)}`),
+      pl.sales || pl.salesReturns || pl.expenses.length ? [
+        h('div', { class: 'stats' },
+          stat('Net sales', money(pl.netSales)), stat('Gross profit', money(pl.grossProfit)),
+          stat('Expenses', money(pl.totalExpenses)), stat(net[0], money(net[1]))),
+        h('h2', null, 'Statement'),
+        h('div', { class: 'scroll' }, h('table', null,
+          h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Particulars'), h('th', { class: 'num', scope: 'col' }, 'Amount'))),
+          h('tbody', null,
+            line('Sales, before GST', pl.sales),
+            line('Less sales returns', pl.salesReturns),
+            line('Net sales', pl.netSales, true),
+            line('Less cost of goods sold', pl.costOfGoods),
+            line('Gross profit', pl.grossProfit, true),
+            pl.expenses.length
+              ? pl.expenses.map(e => line(`Expense: ${e.category}`, e.amount))
+              : h('tr', null, h('td', { colSpan: 2 }, h('span', { class: 'muted' }, 'No expenses recorded in this period.'))),
+            line('Less total expenses', pl.totalExpenses),
+            line(net[0], net[1], true)))),
+        h('div', { class: 'actions' }, link('Add expense', 'expenses/new'), link('View expenses', 'expenses')),
+        h('p', { class: 'muted' }, 'Sales are counted before GST. Cost of goods sold uses each batch’s purchase rate, with goods returned to stock taken back out. Cancelled bills are left out.'),
+      ] : empty('No sales or expenses in this period. Choose other dates, or record an expense.',
+        link('Add expense', 'expenses/new', 'btn primary')),
+    ]);
+}
+// ── end accounting ──
+
 async function expiry() {
   const batches = await api('GET', '/reports/expiry?days=90');
   return page('Expiry', { back: ['', 'Home'] },
@@ -1020,6 +1220,10 @@ function more() {
       ['outstanding/customer', 'Customers owe you', 'Outstanding receivables'],
       ['outstanding/supplier', 'You owe suppliers', 'Outstanding payables'],
       ['returns', 'Returns', 'Sales returns and purchase returns'],
+      ['expenses', 'Expenses', 'Rent, salaries and other running costs'],
+      ['books/cash', 'Cash and bank book', 'Money in and out with a running balance'],
+      ['day-book', 'Day book', 'Everything recorded on one day'],
+      ['profit-loss', 'Profit and loss', 'Sales, cost of goods, expenses, net profit'],
       ['reports', 'Reports', 'Sales, purchases, GST, profit, downloads'],
       ['expiry', 'Expiry', 'Expired and near-expiry batches'],
       ['low-stock', 'Low stock', 'Items at or below reorder level'],
@@ -1049,6 +1253,8 @@ const routes = [
   [/^reports$/, reports, 'more'], [/^low-stock$/, lowStock, 'home'], [/^password$/, passwordForm, 'more'],
   [/^users$/, users, 'more'], [/^users\/new$/, () => userForm(), 'more'], [/^users\/(\d+)\/edit$/, userForm, 'more'],
   [/^outstanding\/(customer|supplier)$/, outstanding, 'home'], [/^expiry$/, expiry, 'home'], [/^settings$/, settings, 'more'],
+  [/^expenses$/, expensesList, 'more'], [/^expenses\/new$/, expenseForm, 'more'], [/^books\/(cash|bank)$/, cashBook, 'more'],
+  [/^day-book$/, dayBook, 'more'], [/^profit-loss$/, profitLoss, 'more'],
 ];
 
 const TABS = [['', 'Home', 'home'], ['sales', 'Sales', 'sales'], ['purchases', 'Purchases', 'purchases'], ['stock', 'Stock', 'stock'], ['more', 'More', 'more']];

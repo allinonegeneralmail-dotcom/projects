@@ -216,6 +216,16 @@ export function createApp(store, { setupCode = null, allowedHosts = [], trustPro
 
     ['POST', '/api/payments', async c => store.createPayment(await c.body())],
 
+    // ── accounting ──
+    ['GET', '/api/expenses', () => store.listExpenses()],
+    ['GET', '/api/expenses/categories', () => store.expenseCategories()],
+    ['POST', '/api/expenses', async c => store.createExpense(await c.body())],
+    ['DELETE', '/api/expenses/:id', c => store.deleteExpense(c.params.id), 'admin'],
+    ['GET', '/api/reports/cash-book', c => store.cashBook(c.query.get('account'), ...period(c))],
+    ['GET', '/api/reports/day-book', c => store.dayBook(c.query.get('date'))],
+    ['GET', '/api/reports/profit-loss', c => store.profitAndLoss(...period(c))],
+    // ── end accounting ──
+
     ['GET', '/api/reports/dashboard', () => store.dashboard()],
     ['GET', '/api/reports/stock', c => store.stockReport(c.query.get('q') ?? '')],
     ['GET', '/api/reports/expiry', c => store.expiryReport(c.query.get('days') ?? 90)],
