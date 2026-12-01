@@ -1,0 +1,12 @@
+{
+  "name": "pharma-erp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Inventory, billing and accounts for pharma distributors. Works on phone, tablet and desktop.",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  }
+}
