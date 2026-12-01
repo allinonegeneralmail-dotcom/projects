@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Claude Usage Meter",
+  "version": "0.1.0",
+  "description": "Shows your Claude plan, current session usage and weekly limits from your own signed-in claude.ai account.",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "alarms"],
+  "host_permissions": [
+    "https://claude.ai/api/organizations",
+    "https://claude.ai/api/organizations/*/usage",
+    "https://claude.ai/api/organizations/*/overage_spend_limit",
+    "https://claude.ai/api/organizations/*/prepaid/credits"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Claude Usage Meter",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
