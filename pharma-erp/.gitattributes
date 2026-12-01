@@ -1,0 +1,6 @@
+# Windows batch files must keep CRLF line endings: cmd.exe can misread
+# labels and long lines in .bat files that use LF only.
+# "-text" tells git never to convert them, so the committed file, every
+# checkout (Windows, Mac or Linux) and every downloaded ZIP are identical,
+# byte for byte. test/windows-scripts.test.js fails if a .bat loses its CRLF.
+*.bat -text whitespace=cr-at-eol
