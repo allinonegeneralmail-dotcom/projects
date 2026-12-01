@@ -1,6 +1,7 @@
 // HTTP layer: password login, JSON API, static files. No dependencies.
 import http from 'node:http';
 import path from 'node:path';
+import { realpathSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import { promisify } from 'node:util';
@@ -435,7 +436,13 @@ export function createApp(store, { setupCode = null, allowedHosts = [], trustPro
   return server;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Started directly (not imported by a test). Compare real paths, so starting
+// the app through a shortcut folder (symlink or junction) still works.
+const startedDirectly = (() => {
+  try { return realpathSync(process.argv[1] ?? '') === fileURLToPath(import.meta.url); } catch { return false; }
+})();
+
+if (startedDirectly) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
   // The data file lives beside the app unless DB_FILE says otherwise, so it

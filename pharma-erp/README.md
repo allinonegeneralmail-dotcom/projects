@@ -9,18 +9,46 @@ compatible with any commercial ERP product.
 
 ## What it does
 
-- **Items and stock** with batch number, expiry, MRP, purchase rate and sale rate
-- **Purchases**: supplier bills bring stock in, including free quantity
-- **Sales**: GST invoices that pick the earliest-expiring batch first, with
-  free quantity and line discount; CGST + SGST or IGST is chosen from the
+**Stock**
+- Items with batch number, expiry, MRP, purchase rate and sale rate
+- Low-stock warnings from a reorder level you set per item
+- Expired and expiring-in-90-days report
+- Schemes such as "10 + 1 free", filled in automatically on a sale
+
+**Buying and selling**
+- Purchases: supplier bills bring stock in, including free quantity
+- Sales: GST invoices that offer the earliest-expiring batch first, with free
+  quantity and line discount; CGST + SGST or IGST is chosen from the
   customer's state; invoices can be printed
-- **Safety checks**: you can't sell more than a batch holds, and expired
-  batches can't be billed
-- **Customers and suppliers** with opening balance, ledger and running balance
-- **Receipts and payments** (cash, UPI, bank, cheque)
-- **Reports**: dashboard, stock value, expired / expiring in 90 days,
-  who owes you, whom you owe
-- Password sign-in; light and dark mode; "Add to Home screen" on phones
+- Sales orders: a salesman takes an order on a phone; the office turns it into
+  an invoice in one tap, with batches picked automatically
+- Returns: made against the original invoice or purchase bill, at that bill's
+  price and GST rate
+- Cancelling a sale or purchase (admins), which puts the stock back
+
+**Accounts**
+- Customer and supplier ledgers with opening balance, running balance and
+  credit limit
+- Receipts and payments (cash, UPI, bank, cheque), expenses
+- Cash book, bank book, day book, profit and loss
+- Reports for a date range: sales, purchases, GST by rate, HSN summary,
+  estimated gross profit, and CSV downloads for your accountant
+
+**Running the business**
+- Users with their own sign-in: staff (billing, stock, payments) and admin
+  (also users, cancellations, corrections, business details)
+- Import items, customers, suppliers and opening stock from spreadsheets
+  (CSV), and export them
+- A backup of the data every day, the newest 14 kept
+- Works on phone, tablet and desktop; light and dark mode; "Add to Home
+  screen" on phones
+
+**Checks it makes for you**
+- You can't sell more than a batch holds, and expired batches can't be billed
+- You can't return more than was billed, or cancel a bill that has returns
+- A later purchase can't quietly change a batch's expiry or MRP
+- The same supplier bill can't be entered twice, and a save retried after a
+  dropped connection isn't recorded twice
 
 ## Run it
 
@@ -30,17 +58,32 @@ Needs [Node.js](https://nodejs.org) 22.13 or newer. No other installs.
 npm start
 ```
 
-Open <http://localhost:3000> on that computer and create your password.
-On a phone or tablet on the same Wi-Fi, open `http://<computer's IP>:3000`.
-
-Settings (environment variables): `PORT` (default 3000), `HOST` (default
-`0.0.0.0`; use `127.0.0.1` to keep it to this computer), `DB_FILE` (default
-`data.db` in the current folder).
-
-All data lives in that one `data.db` file. **Back it up** by copying it while
-the server is stopped.
+Open <http://localhost:3000> on that computer and create the first (admin)
+account. On a phone or tablet on the same Wi-Fi, open
+`http://<computer's IP>:3000`.
 
 On a Windows PC you do not need to type any of this. Follow the next section.
+
+First-time setup is open only on the computer running the app. To set up
+from another device you need the 6-digit setup code the app prints when it
+starts (on Windows it is in `pharma-erp.log`).
+
+Settings (environment variables):
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `PORT` | `3000` | Port to listen on |
+| `HOST` | `0.0.0.0` | Use `127.0.0.1` to keep the app to this computer |
+| `DB_FILE` | `data.db` in the app folder | Where the data is kept |
+| `BACKUP_DIR` | `backups` beside the data file | Where daily backups go |
+| `BUSINESS_TZ` | `Asia/Kolkata` | Time zone used for "today" and expiry |
+| `ALLOWED_HOSTS` | none | Extra names the app may be opened under, comma separated (IP addresses, `localhost` and the computer's own name always work) |
+| `TRUST_PROXY` | off | Set to `1` behind a reverse proxy, so sign-in limits see each visitor's own address |
+
+All data lives in `data.db` (plus `data.db-wal` and `data.db-shm` while the
+app is running). **Do not back up by copying `data.db` alone**: recent entries
+may still be in the `-wal` file. Copy the files in the `backups` folder, which
+are complete on their own, or stop the app and copy the whole folder.
 
 ## Windows: step by step for the shop PC
 
@@ -273,15 +316,22 @@ old.**
 
 ## Before using it for real business
 
-- The connection is plain HTTP. On your own Wi-Fi that is usually acceptable;
-  do **not** expose it to the internet without HTTPS in front of it
-  (a reverse proxy or a tunnel).
-- There is one shared password and no per-user roles yet.
-- Saved bills can't be edited or cancelled yet, and there are no sales
-  returns or credit notes.
-- No GST return exports (GSTR-1 etc.), e-invoice or e-way bill.
-- Have your accountant check the tax figures against your own practice
-  before relying on them.
+- **It is new.** It has automated tests and has been exercised in a browser,
+  but it has not been run by a real business yet. Run it beside your current
+  system for a while and compare the numbers.
+- **Have your accountant check the tax figures** against your own practice.
+  Known gaps: no GSTR-1 or other return files, no e-invoice or e-way bill,
+  and CGST and SGST are shown as the invoice's GST split in two (they can
+  differ by one paisa when the total is odd).
+- **The connection is plain HTTP.** On your own Wi-Fi that is usually
+  acceptable. Do **not** expose it to the internet without HTTPS in front of
+  it (a reverse proxy or a tunnel), with `ALLOWED_HOSTS` and `TRUST_PROXY` set.
+- **Backups are on the same disk as the data.** Copy the `backups` folder to
+  a USB drive or cloud folder regularly.
+- **Not built yet:** editing a saved bill (cancel it and enter it again),
+  carrying forward the short part of an order, opening cash or bank balance,
+  barcode scanning, multiple branches, and price lists per customer.
+- Sales, purchase and return lists show the latest 200 entries.
 
 ## Development
 
