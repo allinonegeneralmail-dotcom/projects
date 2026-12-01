@@ -362,6 +362,109 @@ export function openStore(path = ':memory:') {
       return all(`SELECT * FROM batches WHERE item_id = ? ${includeEmpty ? '' : 'AND qty > 0'} ORDER BY expiry, id`, item(itemId).id);
     },
 
+    // ── import / export ── (spreadsheet rows in and out; csv.js reads the files)
+    // Stock that was already on the shelf when the business started using this
+    // app. The item is found by name and the batch is added, or topped up if the
+    // item already has it. No purchase bill is made, so no supplier balance moves.
+    addOpeningStock(input) {
+      const name = text(input.item, 'Item name', { required: true });
+      const it = get('SELECT id FROM items WHERE name = ?', name);
+      if (!it) throw new ValidationError(`No item is named “${name}”. Add it under Stock or import your items file first.`);
+      const batchNo = text(input.batch_no, 'Batch no.', { required: true, max: 40 });
+      const written = text(input.expiry, 'Expiry', { max: 40 });
+      let expiry;
+      try {
+        expiry = expiryMonth(written);
+      } catch {
+        throw new ValidationError(`Expiry ${written ? `“${written}” is not a month and year` : 'is required'}. Write it like 06/2027.`);
+      }
+      const qty = number(input.qty, 'Quantity', { min: 1, max: 1e6, integer: true });
+      const rate = number(input.purchase_rate, 'Purchase rate', { max: 1e7 });
+      const mrp = number(input.mrp, 'MRP', { max: 1e7 });
+      const saleRate = number(input.sale_rate, 'Sale rate', { max: 1e7, fallback: rate });
+      // Same rule as a purchase: more of a known batch tops it up, but its expiry and MRP can't be changed this way.
+      const held = get('SELECT * FROM batches WHERE item_id = ? AND batch_no = ?', it.id, batchNo);
+      const existed = Boolean(held);
+      if (held) {
+        if (held.expiry !== expiry) throw new ValidationError(`Batch ${held.batch_no} of ${name} is already recorded with expiry ${showExpiry(held.expiry)}. Check the batch number and expiry.`);
+        if (held.mrp !== mrp) throw new ValidationError(`Batch ${held.batch_no} of ${name} is already recorded with MRP ${held.mrp}. Check the batch number and MRP.`);
+        const cost = (held.qty * (held.cost ?? held.purchase_rate) + qty * rate) / (held.qty + qty);
+        run('UPDATE batches SET qty = qty + ?, cost = ?, purchase_rate = ?, sale_rate = ? WHERE id = ?',
+          qty, cost, rate, input.sale_rate === undefined || input.sale_rate === null || input.sale_rate === '' ? held.sale_rate : saleRate, held.id);
+      } else {
+        run('INSERT INTO batches (item_id, batch_no, expiry, mrp, purchase_rate, sale_rate, qty, cost) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+          it.id, batchNo, expiry, mrp, rate, saleRate, qty, rate);
+      }
+      return { ...get('SELECT * FROM batches WHERE item_id = ? AND batch_no = ?', it.id, batchNo), existed };
+    },
+    // Saves spreadsheet rows ([{ row, values }], as csv.js reads them) of one
+    // kind: 'items', 'parties' or 'stock'. Items and parties are matched by
+    // name: a new name is added, a known one is updated and keeps whatever the
+    // file leaves blank. Every row goes through the same validation as manual
+    // entry, inside one transaction; row problems are collected, not thrown.
+    // The transaction is kept only when `confirm` is set and no row has a
+    // problem, so a preview runs exactly what the import will and writes nothing.
+    importRows(kind, rows, confirm = false) {
+      const given = values => Object.fromEntries(Object.entries(values).filter(([, value]) => String(value ?? '').trim() !== ''));
+      const firstRow = new Map(); // name → the first row that uses it
+      const once = (key, name, row) => {
+        if (!name) return;
+        if (firstRow.has(key)) throw new ValidationError(`“${name}” is also on row ${firstRow.get(key)}. Keep only one row for each name.`);
+        firstRow.set(key, row);
+      };
+      // Each returns true when the row changed a record that already existed.
+      const save = new Map([
+        ['items', (v, row) => {
+          const name = text(v.name, 'Item name');
+          once(name.toLowerCase(), name, row);
+          const existing = get('SELECT * FROM items WHERE name = ?', name);
+          this.saveItem({ ...existing, ...given(v) }, existing?.id);
+          return Boolean(existing);
+        }],
+        ['parties', (v, row) => {
+          const type = /^(customer|supplier)s?$/.exec(text(v.type, 'Type').toLowerCase())?.[1];
+          if (!type) throw new ValidationError('Type must be customer or supplier.');
+          const name = text(v.name, 'Name');
+          once(`${type}\n${name.toLowerCase()}`, name, row);
+          const existing = get('SELECT * FROM parties WHERE type = ? AND name = ?', type, name);
+          this.saveParty({ ...existing, ...given(v), type }, existing?.id);
+          return Boolean(existing);
+        }],
+        ['stock', v => this.addOpeningStock(v).existed],
+      ]).get(kind);
+      if (!save) throw new ValidationError('Import type must be items, parties or stock.');
+      if (!Array.isArray(rows) || rows.length === 0) throw new ValidationError('There are no rows to import.');
+      const report = { rows: rows.length, valid: 0, added: 0, updated: 0, problems: [], imported: false };
+      try {
+        transaction(() => {
+          for (const { row, values } of rows) {
+            try {
+              report[save(values, row) ? 'updated' : 'added'] += 1;
+            } catch (err) {
+              if (!(err instanceof ValidationError)) throw err;
+              report.problems.push({ row, message: err.message });
+            }
+          }
+          report.valid = rows.length - report.problems.length;
+          report.imported = Boolean(confirm) && report.problems.length === 0;
+          if (!report.imported) throw report; // makes transaction() roll back; caught just below
+        });
+      } catch (err) {
+        if (err !== report) throw err;
+      }
+      return report;
+    },
+    // Rows for the export files, in the layouts the import reads back.
+    exportItems: () => all('SELECT name, manufacturer, pack, hsn, gst_rate, reorder_level FROM items ORDER BY name'),
+    exportParties(type) {
+      if (type !== 'customer' && type !== 'supplier') throw new ValidationError('Party type must be customer or supplier.');
+      return all(`SELECT type, name, phone, address, state, gstin, dl_no, opening_balance, credit_limit
+                  FROM parties WHERE type = ? ORDER BY name`, type);
+    },
+    // One row for each batch that has stock.
+    exportStock: () => all(`SELECT i.name AS item, b.batch_no, b.expiry, b.qty, b.purchase_rate, b.mrp, b.sale_rate
+                            FROM batches b JOIN items i ON i.id = b.item_id WHERE b.qty > 0 ORDER BY i.name, b.expiry, b.id`),
+
     // ── parties ──
     listParties(type, q = '') {
       if (type !== 'customer' && type !== 'supplier') throw new ValidationError('Party type must be customer or supplier.');
