@@ -168,6 +168,19 @@ input, select, textarea {
 
 textarea { min-height: 72px; resize: vertical; }
 
+/* The button inside a file chooser (import screens). */
+input[type="file"]::file-selector-button {
+  margin-right: 12px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
 .check { display: flex; align-items: center; gap: 12px; min-height: 44px; }
 .check input { flex: none; width: 20px; height: 20px; min-height: 0; padding: 0; accent-color: var(--accent); }
 

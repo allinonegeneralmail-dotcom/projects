@@ -600,6 +600,191 @@ async function itemForm(id) {
       field('Give free', numberInput('scheme_free', { value: item.scheme_free ?? 0, step: 1, inputMode: 'numeric' }), 'e.g. 10 and 1 for “10 + 1”.'))));
 }
 
+// ── import / export ── (admins only; the server refuses everyone else)
+// Column headings here must match the layouts in csv.js on the server.
+const IMPORT_MAX_BYTES = 2 * 1024 * 1024;
+const IMPORTS = {
+  items: {
+    title: 'Import items',
+    intro: 'One row for each item. An item whose name is already in the app is updated, and its blank cells keep what is saved.',
+    columns: [
+      ['Name', 'Needed. Include the strength, e.g. Paracetamol 500 mg.'],
+      ['Manufacturer', 'The company that makes it.'],
+      ['Pack', 'e.g. 10x10.'],
+      ['HSN', 'HSN code.'],
+      ['GST %', 'A number from 0 to 28. A new item gets 12 if this is blank.'],
+      ['Reorder level', 'Whole number. You are warned when stock falls to it.'],
+    ],
+    rows: ['item', 'items'], added: ['new item', 'new items'],
+    updated: ['item already in the app', 'items already in the app'], update: ['update', 'updated'],
+    next: ['stock', 'View stock'],
+  },
+  parties: {
+    title: 'Import customers and suppliers',
+    intro: 'One row for each customer or supplier. A name that is already in the app is updated, and its blank cells keep what is saved.',
+    columns: [
+      ['Type', 'Needed. Write customer or supplier.'],
+      ['Name', 'Needed.'],
+      ['Phone', ''],
+      ['Address', ''],
+      ['State', 'e.g. Telangana. A customer in another state is billed with IGST.'],
+      ['GSTIN', ''],
+      ['Drug licence no.', ''],
+      ['Opening balance', 'What a customer owed you, or you owed a supplier, on the day you start. A number without ₹.'],
+      ['Credit limit', 'For customers. 0 or blank for no limit.'],
+    ],
+    rows: ['customer or supplier', 'customers and suppliers'], added: ['new name', 'new names'],
+    updated: ['name already in the app', 'names already in the app'], update: ['update', 'updated'],
+    next: ['parties/customer', 'View customers'],
+  },
+  stock: {
+    title: 'Import opening stock',
+    intro: 'One row for each batch on your shelves. Import your items first: a row whose item name is not in the app is refused.',
+    columns: [
+      ['Item name', 'Needed. Exactly as the item is named in the app.'],
+      ['Batch no.', 'Needed.'],
+      ['Expiry', 'Needed. Month and year, like 06/2027 or 2027-06.'],
+      ['Quantity', 'Needed. Whole number of packs.'],
+      ['Purchase rate', 'Needed. What one pack cost you, before GST.'],
+      ['MRP', 'Needed.'],
+      ['Sale rate', 'Your selling price. The purchase rate is used if this is blank.'],
+    ],
+    rows: ['stock row', 'stock rows'], added: ['new batch', 'new batches'],
+    updated: ['batch you already have', 'batches you already have'], update: ['add stock to', 'added stock to'],
+    note: 'No purchase bill is made and no supplier balance changes. A batch you already have gets this quantity added on top, so import each stock file once only.',
+    next: ['stock', 'View stock'],
+  },
+};
+
+const adminOnly = () => page('Import and export', { back: ['more', 'More'] },
+  empty('Only an admin can import or export data. Ask an admin to sign in and do this.'));
+
+// Excel’s “CSV (Comma delimited)” is in the Windows character set, not UTF-8,
+// and its “Unicode Text” is UTF-16; read each as what it is.
+async function fileText(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder('windows-1252').decode(bytes);
+  }
+}
+
+function dataHub() {
+  if (!isAdmin()) return adminOnly();
+  const download = (name, label) => h('a', { class: 'btn', href: `/api/export/${name}.csv`, download: '' }, label);
+  return page('Import and export', { back: ['more', 'More'] },
+    h('h2', null, 'Import from a spreadsheet'),
+    h('p', { class: 'muted' }, 'Moving from another system? Save each list as a CSV file and import it here. Import items before opening stock, because stock rows are matched to items by name.'),
+    h('ul', { class: 'list' }, [
+      ['import/items', IMPORTS.items.title, 'Name, manufacturer, pack, HSN, GST %, reorder level'],
+      ['import/parties', IMPORTS.parties.title, 'Contact details, GSTIN, opening balance, credit limit'],
+      ['import/stock', IMPORTS.stock.title, 'Batches on your shelves, with expiry and rates'],
+    ].map(([path, title, sub]) => h('li', null, row(path, title, sub)))),
+    h('h2', null, 'Export to a spreadsheet'),
+    h('p', { class: 'muted' }, 'CSV files open in Excel. Each has the same columns as its import, so it can be imported again here or into another copy of this app.'),
+    h('div', { class: 'actions' }, download('items', 'Download items'), download('customers', 'Download customers'),
+      download('suppliers', 'Download suppliers'), download('stock', 'Download current stock')),
+    h('p', { class: 'muted' }, 'Current stock has one row for each batch in stock. Customers and suppliers carry their opening balance, not today’s balance.'));
+}
+
+function importForm(kind) {
+  if (!isAdmin()) return adminOnly();
+  const spec = IMPORTS[kind];
+  const fileInput = h('input', { type: 'file', accept: '.csv,text/csv' });
+  const outcome = h('div', { class: 'stack' });
+  const steps = h('div');
+  let csvText = ''; // the chosen file, kept from the check to the import
+
+  const send = confirm => api('POST', `/import/${kind}`, { csv: csvText, confirm });
+  const stat = (label, value) => h('div', { class: 'stat' }, h('span', null, label), h('b', null, String(value)));
+  // “add 8 new batches and add stock to 2 batches you already have”
+  const tally = (report, tense) => [
+    report.added > 0 && `${['add', 'added'][tense]} ${count(report.added, ...spec.added)}`,
+    report.updated > 0 && `${spec.update[tense]} ${count(report.updated, ...spec.updated)}`,
+  ].filter(Boolean).join(' and ');
+  const show = (heading, ...content) => {
+    outcome.replaceChildren(heading, ...content.flat().filter(Boolean));
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ block: 'start' });
+  };
+
+  const showDone = report => {
+    const done = tally(report, 1);
+    steps.replaceChildren(outcome);
+    show(h('h2', { tabIndex: -1 }, 'Import finished'),
+      h('p', { role: 'status' }, `${done[0].toUpperCase()}${done.slice(1)}.`),
+      h('div', { class: 'actions' }, link(spec.next[1], spec.next[0], 'btn primary'),
+        h('button', { class: 'btn', type: 'button', onclick: render }, 'Import another file')));
+  };
+
+  const showPreview = report => {
+    const bad = report.problems.length;
+    const alert = h('p', { class: 'alert', role: 'alert', hidden: true });
+    const confirm = h('button', {
+      class: 'btn primary', type: 'button',
+      onclick: async () => {
+        alert.hidden = true;
+        confirm.disabled = true;
+        try {
+          const done = await send(true);
+          // The check is repeated as part of the import; show it again if it no longer passes.
+          if (done.imported) showDone(done); else showPreview(done);
+        } catch (err) {
+          alert.textContent = err instanceof ApiError ? err.message : 'Something went wrong. Try again.';
+          alert.hidden = false;
+          confirm.disabled = false;
+          if (!(err instanceof ApiError)) console.error(err);
+        }
+      },
+    }, `Import ${count(report.valid, ...spec.rows)}`);
+    show(h('h2', { tabIndex: -1 }, bad ? 'This file needs fixing' : 'Ready to import'),
+      h('div', { class: 'stats' }, stat('Rows in the file', report.rows), stat('Valid rows', report.valid), stat('Rows with problems', bad)),
+      report.ignored.length > 0 && h('p', { class: 'muted' }, `${report.ignored.length === 1 ? 'A column that is' : 'Columns that are'} not used: ${report.ignored.join(', ')}.`),
+      bad > 0
+        ? [
+          h('p', { class: 'alert' }, 'Nothing has been imported. Fix the rows below in your spreadsheet, save it as CSV again, then choose the file and check it once more.'),
+          h('div', { class: 'scroll' }, h('table', null,
+            h('thead', null, h('tr', null, h('th', { class: 'num', scope: 'col' }, 'Row'), h('th', { scope: 'col' }, 'What is wrong'))),
+            h('tbody', null, report.problems.map(p => h('tr', null, h('td', { class: 'num' }, String(p.row)), h('td', null, p.message)))))),
+        ]
+        : [
+          h('p', null, `Nothing is saved yet. Importing will ${tally(report, 0)}.`),
+          spec.note && h('p', { class: 'muted' }, spec.note),
+          alert,
+          h('div', { class: 'actions' }, confirm,
+            h('button', { class: 'btn', type: 'button', onclick: () => { fileInput.value = ''; outcome.replaceChildren(); fileInput.focus(); } }, 'Choose another file')),
+        ]);
+  };
+
+  fileInput.addEventListener('change', () => outcome.replaceChildren());
+  steps.append(
+    h('p', { class: 'muted' }, spec.intro),
+    h('h2', null, '1. Prepare your file'),
+    h('p', null, 'The first row holds the column headings below, in any order. Download the template to start from a file that already has them, and replace its example row with your own.'),
+    h('div', { class: 'scroll' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Column heading'), h('th', { scope: 'col' }, 'What goes in it'))),
+      h('tbody', null, spec.columns.map(([name, about]) => h('tr', null, h('td', null, name), h('td', null, about)))))),
+    h('div', { class: 'actions' }, h('a', { class: 'btn', href: `/api/import/${kind}/template.csv`, download: '' }, 'Download template')),
+    h('h2', null, '2. Choose the file and check it'),
+    form('Check file', async () => {
+      outcome.replaceChildren();
+      const file = fileInput.files[0];
+      if (!file) throw new ApiError('Choose a CSV file first.');
+      if (/\.(xlsx?|ods|numbers)$/i.test(file.name)) {
+        throw new ApiError('This is a spreadsheet workbook, not a CSV file. Open it, choose Save As, pick “CSV (Comma delimited)”, then choose that file here.');
+      }
+      if (file.size > IMPORT_MAX_BYTES) {
+        throw new ApiError(`This file is ${(file.size / 1024 / 1024).toFixed(1)} MB. Files up to 2 MB can be imported, so split the spreadsheet into smaller files and import them one after another.`);
+      }
+      csvText = await fileText(file);
+      showPreview(await send(false));
+    }, field('CSV file', fileInput, 'Saved from Excel or Google Sheets as CSV. Up to 2 MB and 5,000 rows. Checking a file does not save anything.')),
+    outcome);
+  return page(spec.title, { back: ['data', 'Import and export'] }, steps);
+}
+
 const plural = { customer: 'Customers', supplier: 'Suppliers' };
 
 function parties(type) {
@@ -824,6 +1009,7 @@ function more() {
       ['low-stock', 'Low stock', 'Items at or below reorder level'],
       isAdmin() && ['users', 'Users', 'Who can sign in, and their roles'],
       isAdmin() && ['settings', 'Business details', 'Name, address, GSTIN, licence'],
+      isAdmin() && ['data', 'Import and export', 'Move data in or out with spreadsheets'],
       ['password', 'Change password', `Signed in as ${me.name} (${me.username})`],
     ].filter(Boolean).map(([path, title, sub]) => h('li', null, row(path, title, sub)))),
     h('div', { class: 'actions' }, h('button', {
@@ -847,6 +1033,7 @@ const routes = [
   [/^reports$/, reports, 'more'], [/^low-stock$/, lowStock, 'home'], [/^password$/, passwordForm, 'more'],
   [/^users$/, users, 'more'], [/^users\/new$/, () => userForm(), 'more'], [/^users\/(\d+)\/edit$/, userForm, 'more'],
   [/^outstanding\/(customer|supplier)$/, outstanding, 'home'], [/^expiry$/, expiry, 'home'], [/^settings$/, settings, 'more'],
+  [/^data$/, dataHub, 'more'], [/^import\/(items|parties|stock)$/, importForm, 'more'],
 ];
 
 const TABS = [['', 'Home', 'home'], ['sales', 'Sales', 'sales'], ['purchases', 'Purchases', 'purchases'], ['stock', 'Stock', 'stock'], ['more', 'More', 'more']];

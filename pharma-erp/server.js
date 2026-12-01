@@ -5,6 +5,7 @@ import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openStore, ValidationError } from './store.js';
+import { CsvError, IMPORT_LIMITS, LAYOUTS, readTable } from './csv.js';
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 const SESSION_MS = 12 * 60 * 60 * 1000;
@@ -68,7 +69,7 @@ export function createApp(store) {
     res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}`);
   }
 
-  async function body(req) {
+  async function body(req, limit = MAX_BODY, tooLarge = 'Request is too large.') {
     if (!(req.headers['content-type'] ?? '').startsWith('application/json')) {
       throw new HttpError(415, 'Send JSON.');
     }
@@ -76,9 +77,11 @@ export function createApp(store) {
     const chunks = [];
     for await (const chunk of req) {
       size += chunk.length;
-      if (size > MAX_BODY) throw new HttpError(413, 'Request is too large.');
-      chunks.push(chunk);
+      // The rest of an oversized upload is read but not kept: cutting it short
+      // would reset the connection before the reply below could be delivered.
+      if (size <= limit) chunks.push(chunk);
     }
+    if (size > limit) throw new HttpError(413, tooLarge);
     try {
       const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
@@ -123,6 +126,40 @@ export function createApp(store) {
     ['GET', '/api/items/:id', c => store.getItem(c.params.id)],
     ['PUT', '/api/items/:id', async c => store.saveItem(await c.body(), Number(c.params.id))],
     ['GET', '/api/items/:id/batches', c => store.listBatches(c.params.id, c.query.get('all') === '1')],
+
+    // ── import / export ── spreadsheets in and out, admins only. csv.js holds the file layouts.
+    ...Object.entries(LAYOUTS).flatMap(([kind, { columns, example }]) => {
+      const tooLarge = `This file is larger than ${IMPORT_LIMITS.bytes / 1024 / 1024} MB. Split the spreadsheet into smaller files and import them one after another.`;
+      return [
+        ['GET', `/api/import/${kind}/template.csv`, () => ({
+          download: `${kind}-template.csv`, text: csv([columns.map(column => column.header), example]),
+        }), 'admin'],
+        // Body: { csv: the file's text, confirm }. Unless `confirm` is true this only
+        // checks the file and reports what importing it would do.
+        ['POST', `/api/import/${kind}`, async c => {
+          // JSON escapes quotes and line breaks, so a request can be up to twice the size of its file.
+          const input = await c.body(2 * IMPORT_LIMITS.bytes + 1024, tooLarge);
+          if (typeof input.csv !== 'string') throw new ValidationError('Choose a CSV file to import.');
+          if (Buffer.byteLength(input.csv) > IMPORT_LIMITS.bytes) throw new HttpError(413, tooLarge);
+          let table;
+          try {
+            table = readTable(input.csv, columns);
+          } catch (err) {
+            throw err instanceof CsvError ? new ValidationError(err.message) : err;
+          }
+          return { ...store.importRows(kind, table.rows, input.confirm === true), ignored: table.ignored };
+        }, 'admin'],
+      ];
+    }),
+    ...[
+      ['items', 'items', () => store.exportItems()],
+      ['customers', 'parties', () => store.exportParties('customer')],
+      ['suppliers', 'parties', () => store.exportParties('supplier')],
+      ['stock', 'stock', () => store.exportStock()],
+    ].map(([name, kind, rows]) => ['GET', `/api/export/${name}.csv`, () => ({
+      download: `${name}.csv`,
+      text: csv([LAYOUTS[kind].columns.map(column => column.header), ...rows().map(r => LAYOUTS[kind].columns.map(column => r[column.key]))]),
+    }), 'admin']),
 
     ['GET', '/api/parties', c => store.listParties(c.query.get('type'), c.query.get('q') ?? '')],
     ['POST', '/api/parties', async c => store.saveParty(await c.body())],
@@ -170,7 +207,7 @@ export function createApp(store) {
   }));
 
   async function api(req, res, url) {
-    const ctx = { query: url.searchParams, body: () => body(req) };
+    const ctx = { query: url.searchParams, body: (...limit) => body(req, ...limit) };
     const ip = req.socket.remoteAddress ?? '';
 
     if (url.pathname === '/api/session' && req.method === 'GET') {
