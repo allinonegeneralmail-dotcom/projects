@@ -369,7 +369,10 @@ export function createApp(store, { setupCode = null, allowedHosts = [], trustPro
           try { sameOrigin &&= new URL(origin).host === req.headers.host; } catch { sameOrigin = false; }
         }
         if (!sameOrigin) throw new HttpError(403, 'This request did not come from the Pharma ERP app.');
-        if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new HttpError(415, 'Send JSON.');
+        // (DELETE carries no body; browsers never send one cross-site without asking first.)
+        if (req.method !== 'DELETE' && !(req.headers['content-type'] ?? '').startsWith('application/json')) {
+          throw new HttpError(415, 'Send JSON.');
+        }
       }
       const result = await api(req, res, url);
       if (result?.download) {
