@@ -1,10 +1,13 @@
 // HTTP layer: password login, JSON API, static files. No dependencies.
 import http from 'node:http';
 import path from 'node:path';
-import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import net from 'node:net';
+import os from 'node:os';
+import { promisify } from 'node:util';
+import { readFile, mkdir, readdir, unlink, rename, chmod } from 'node:fs/promises';
+import { randomBytes, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { openStore, ValidationError } from './store.js';
+import { openStore, ValidationError, businessDate } from './store.js';
 
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'public');
 const SESSION_MS = 12 * 60 * 60 * 1000;
@@ -19,20 +22,41 @@ class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 
-const hashPassword = (password, salt) => scryptSync(password, salt, 64).toString('hex');
+const scryptAsync = promisify(scrypt);
+const MAX_HASHING = 4;
+let hashing = 0;
 
-function newCredentials(password) {
+// Hashing is deliberately slow. It runs off the main thread, and only a few at
+// a time, so a burst of sign-in attempts can't freeze the app for everyone.
+async function hashPassword(password, salt) {
+  if (hashing >= MAX_HASHING) throw new HttpError(503, 'The server is busy. Try again in a moment.');
+  hashing += 1;
+  try {
+    return (await scryptAsync(password, salt, 64)).toString('hex');
+  } finally {
+    hashing -= 1;
+  }
+}
+
+async function newCredentials(password) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 200) {
     throw new ValidationError('Password must be at least 8 characters.');
   }
   const salt = randomBytes(16).toString('hex');
-  return [hashPassword(password, salt), salt];
+  return [await hashPassword(password, salt), salt];
 }
 
-function passwordMatches(password, credentials) {
-  return Boolean(credentials) && typeof password === 'string' && password.length <= 200 &&
-    timingSafeEqual(Buffer.from(hashPassword(password, credentials.salt), 'hex'), Buffer.from(credentials.hash, 'hex'));
+// An unknown username is hashed against a dummy so it takes as long as a real one.
+const DUMMY_CREDENTIALS = { salt: randomBytes(16).toString('hex'), hash: '0'.repeat(128) };
+
+async function passwordMatches(password, credentials) {
+  if (typeof password !== 'string' || password.length > 200) return false;
+  const { salt, hash } = credentials ?? DUMMY_CREDENTIALS;
+  const same = timingSafeEqual(Buffer.from(await hashPassword(password, salt), 'hex'), Buffer.from(hash, 'hex'));
+  return same && Boolean(credentials);
 }
+
+const isLoopback = ip => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 
 // Spreadsheet apps run cells that start with = + - @ as formulas; neutralise them.
 function csv(rows) {
@@ -44,9 +68,48 @@ function csv(rows) {
   return rows.map(row => row.map(cell).join(',')).join('\r\n') + '\r\n';
 }
 
-export function createApp(store) {
+// options.setupCode: required for first-time setup from another device.
+// options.allowedHosts: extra host names the app may be opened under.
+// options.trustProxy: take the client address from X-Forwarded-For.
+export function createApp(store, { setupCode = null, allowedHosts = [], trustProxy = false } = {}) {
   const sessions = new Map(); // token → { userId, expiry (ms) }
-  const failures = new Map(); // ip → { count, until }
+  const attempts = new Map(); // throttle key → { count, locks, until, last }
+  const hostNames = new Set(['localhost', os.hostname().toLowerCase(), `${os.hostname().toLowerCase()}.local`,
+    ...allowedHosts.map(h => h.toLowerCase())]);
+
+  // A web page elsewhere can point its own domain name at this PC ("DNS
+  // rebinding"). Only answer to an IP address or a name we know is ours.
+  function hostAllowed(header) {
+    const host = String(header ?? '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+    return net.isIP(host) !== 0 || hostNames.has(host);
+  }
+
+  function clientIp(req) {
+    const forwarded = trustProxy && String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim();
+    return forwarded || req.socket.remoteAddress || '';
+  }
+
+  // Counts a sign-in attempt and locks the key once it reaches `limit`; each
+  // further lock lasts twice as long, up to 15 minutes.
+  function countAttempt(key, limit) {
+    const now = Date.now();
+    const entry = attempts.get(key) ?? { count: 0, locks: 0, until: 0, last: 0 };
+    entry.count += 1;
+    entry.last = now;
+    if (entry.count >= limit) {
+      entry.count = 0;
+      entry.locks += 1;
+      entry.until = now + Math.min(15, 2 ** (entry.locks - 1)) * 60_000;
+    }
+    attempts.set(key, entry);
+  }
+
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [token, session] of sessions) if (session.expiry < now) sessions.delete(token);
+    for (const [key, entry] of attempts) if (entry.until < now && entry.last < now - 30 * 60_000) attempts.delete(key);
+  }, 10 * 60_000);
+  sweep.unref();
 
   function sessionOf(req) {
     const token = /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie ?? '')?.[1];
@@ -69,9 +132,6 @@ export function createApp(store) {
   }
 
   async function body(req) {
-    if (!(req.headers['content-type'] ?? '').startsWith('application/json')) {
-      throw new HttpError(415, 'Send JSON.');
-    }
     let size = 0;
     const chunks = [];
     for await (const chunk of req) {
@@ -100,21 +160,25 @@ export function createApp(store) {
     ['GET', '/api/users', () => store.listUsers(), 'admin'],
     ['POST', '/api/users', async c => {
       const input = await c.body();
-      return store.createUser(input, ...newCredentials(input.password));
+      return store.createUser(input, ...(await newCredentials(input.password)));
     }, 'admin'],
     ['PUT', '/api/users/:id', async c => {
       const input = await c.body();
       const id = Number(c.params.id);
-      const user = store.updateUser(id, input, ...(input.password ? newCredentials(input.password) : []));
+      if (id === c.user.id && input.password) {
+        throw new ValidationError('To change your own password, use “Change password” so your current one can be checked.');
+      }
+      const user = store.updateUser(id, input, ...(input.password ? await newCredentials(input.password) : []));
       if (!user.active || input.password) endSessionsOf(id);
       return user;
     }, 'admin'],
     ['PUT', '/api/me/password', async c => {
       const input = await c.body();
-      if (!passwordMatches(input.current, store.getCredentialsById(c.user.id))) {
+      if (!(await passwordMatches(input.current, store.getCredentialsById(c.user.id)))) {
         throw new ValidationError('Your current password is not right.');
       }
-      store.updateUser(c.user.id, {}, ...newCredentials(input.password));
+      store.updateUser(c.user.id, {}, ...(await newCredentials(input.password)));
+      c.renewSession(); // signs out every other device using the old password
       return { ok: true };
     }],
 
@@ -177,35 +241,53 @@ export function createApp(store) {
 
   async function api(req, res, url) {
     const ctx = { query: url.searchParams, body: () => body(req) };
-    const ip = req.socket.remoteAddress ?? '';
+    const ip = clientIp(req);
+    const local = isLoopback(ip) && !req.headers['x-forwarded-for'];
 
     if (url.pathname === '/api/session' && req.method === 'GET') {
       const user = sessionOf(req)?.user;
       return {
-        setup: store.hasUsers(), signedIn: Boolean(user),
+        setup: store.hasUsers(), signedIn: Boolean(user), needsSetupCode: !store.hasUsers() && !local,
         user: user ? { id: user.id, username: user.username, name: user.name, role: user.role } : null,
       };
     }
     if (url.pathname === '/api/setup' && req.method === 'POST') {
       if (store.hasUsers()) throw new HttpError(409, 'This app is already set up.');
       const input = await ctx.body();
-      const credentials = newCredentials(input.password);
-      store.saveCompany(input.company ?? {});
+      const codeOk = typeof input.setup_code === 'string' && setupCode !== null && input.setup_code.trim() === setupCode;
+      if (!local && !codeOk) {
+        throw new HttpError(403, 'Enter the setup code shown in the app window on the computer running Pharma ERP.');
+      }
+      const credentials = await newCredentials(input.password);
+      // Nothing below awaits, so two setup requests can't both get past this check.
+      if (store.hasUsers()) throw new HttpError(409, 'This app is already set up.');
+      const company = store.validCompany(input.company ?? {});
       const user = store.createUser({ username: input.username || 'admin', name: input.name || 'Owner', role: 'admin' }, ...credentials);
+      store.saveCompany(company);
       startSession(req, res, user.id);
       return { ok: true };
     }
     if (url.pathname === '/api/login' && req.method === 'POST') {
-      const failure = failures.get(ip);
-      if (failure && failure.until > Date.now()) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
-      const { username, password } = await ctx.body();
+      const input = await ctx.body();
+      const username = typeof input.username === 'string' ? input.username.trim().slice(0, 60) : '';
+      // Throttle per person-and-device (so one person's typos can't lock out
+      // another) and, more loosely, per device.
+      const keys = [[`user:${ip}|${username.toLowerCase()}`, 5], [`ip:${ip}`, 30]];
+      const lockedUntil = Math.max(...keys.map(([key]) => attempts.get(key)?.until ?? 0));
+      if (lockedUntil > Date.now()) {
+        const minutes = Math.ceil((lockedUntil - Date.now()) / 60_000);
+        throw new HttpError(429, `Too many attempts. Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`);
+      }
+      // Count the attempt before the slow password check, so a burst of
+      // simultaneous guesses can't all be judged against a stale count.
+      for (const [key, limit] of keys) countAttempt(key, limit);
       const credentials = store.getCredentials(username);
-      if (!passwordMatches(password, credentials) || !credentials.active) {
-        const count = (failure?.count ?? 0) + 1;
-        failures.set(ip, { count: count >= 5 ? 0 : count, until: count >= 5 ? Date.now() + 60_000 : 0 });
+      if (!(await passwordMatches(input.password, credentials)) || !credentials.active) {
         throw new HttpError(401, 'That username or password is not right.');
       }
-      failures.delete(ip);
+      attempts.delete(keys[0][0]);
+      const device = attempts.get(keys[1][0]);
+      if (device) device.count = Math.max(0, device.count - 1);
       startSession(req, res, credentials.id);
       return { ok: true };
     }
@@ -222,7 +304,10 @@ export function createApp(store) {
       const match = route.method === req.method && route.regex.exec(url.pathname);
       if (!match) continue;
       if (route.role === 'admin' && user.role !== 'admin') throw new HttpError(403, 'Only an admin can do this.');
-      return route.handler({ ...ctx, user, params: match.groups ?? {} });
+      return route.handler({
+        ...ctx, user, params: match.groups ?? {},
+        renewSession: () => { endSessionsOf(user.id); startSession(req, res, user.id); },
+      });
     }
     throw new HttpError(404, 'Not found.');
   }
@@ -241,17 +326,40 @@ export function createApp(store) {
     res.end(data);
   }
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; base-uri 'none'");
     const isApi = (req.url ?? '').startsWith('/api/');
     try {
-      const url = new URL(req.url ?? '/', 'http://localhost');
+      if (!hostAllowed(req.headers.host)) {
+        throw new HttpError(421, 'Open Pharma ERP using this computer’s IP address, or add this name to ALLOWED_HOSTS.');
+      }
+      let url;
+      let pathname;
+      try {
+        url = new URL(req.url ?? '/', 'http://localhost');
+        pathname = decodeURIComponent(url.pathname);
+      } catch {
+        throw new HttpError(400, 'That address is not valid.');
+      }
+      const safe = req.method === 'GET' || req.method === 'HEAD';
       if (!isApi) {
-        if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed.');
-        return await serveStatic(res, decodeURIComponent(url.pathname));
+        if (!safe) throw new HttpError(405, 'Method not allowed.');
+        return await serveStatic(res, pathname);
+      }
+      if (!safe) {
+        // Changes must come from this app's own pages, as JSON. Another site
+        // (or another program on the same PC) can't make a browser send that.
+        const origin = req.headers.origin;
+        const site = req.headers['sec-fetch-site'];
+        let sameOrigin = !site || site === 'same-origin' || site === 'none';
+        if (origin) {
+          try { sameOrigin &&= new URL(origin).host === req.headers.host; } catch { sameOrigin = false; }
+        }
+        if (!sameOrigin) throw new HttpError(403, 'This request did not come from the Pharma ERP app.');
+        if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new HttpError(415, 'Send JSON.');
       }
       const result = await api(req, res, url);
       if (result?.download) {
@@ -271,23 +379,35 @@ export function createApp(store) {
       res.end(isApi ? JSON.stringify({ error: message }) : message);
     }
   });
+  server.on('close', () => clearInterval(sweep));
+  return server;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
-  const dbFile = process.env.DB_FILE || path.join(process.cwd(), 'data.db');
+  // The data file lives beside the app unless DB_FILE says otherwise, so it
+  // doesn't depend on which folder the app happened to be started from.
+  const appDir = path.dirname(fileURLToPath(import.meta.url));
+  const dbFile = process.env.DB_FILE || path.join(appDir, 'data.db');
   const store = openStore(dbFile);
+  const ownerOnly = file => chmod(file, 0o600).catch(() => {});
 
   // One backup per day in ./backups next to the database; the newest 14 are kept.
   const backupDir = process.env.BACKUP_DIR || path.join(path.dirname(path.resolve(dbFile)), 'backups');
   const backup = async () => {
     try {
-      await mkdir(backupDir, { recursive: true });
-      const existing = (await readdir(backupDir)).filter(f => /^data-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
-      const name = `data-${new Date().toISOString().slice(0, 10)}.db`;
+      await mkdir(backupDir, { recursive: true, mode: 0o700 });
+      const files = await readdir(backupDir);
+      for (const stale of files.filter(f => f.endsWith('.tmp'))) await unlink(path.join(backupDir, stale));
+      const existing = files.filter(f => /^data-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
+      const name = `data-${businessDate()}.db`;
       if (!existing.includes(name)) {
-        store.backupTo(path.join(backupDir, name));
+        // Write to a temporary name first: a half-written backup must never look like a good one.
+        const partial = path.join(backupDir, `${name}.tmp`);
+        store.backupTo(partial);
+        await ownerOnly(partial);
+        await rename(partial, path.join(backupDir, name));
         existing.push(name);
         console.log(`Backup written: ${path.join(backupDir, name)}`);
       }
@@ -297,10 +417,21 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
   };
   if (dbFile !== ':memory:') {
+    ownerOnly(dbFile);
     backup();
     setInterval(backup, 60 * 60 * 1000).unref();
   }
-  createApp(store).listen(port, host, () => {
+
+  const setupCode = store.hasUsers() ? null : String(randomInt(100000, 1000000));
+  if (setupCode) {
+    console.log(`First-time setup: open the app on THIS computer, or from another device using setup code ${setupCode}`);
+  }
+  const options = {
+    setupCode,
+    allowedHosts: (process.env.ALLOWED_HOSTS || '').split(',').map(h => h.trim()).filter(Boolean),
+    trustProxy: process.env.TRUST_PROXY === '1',
+  };
+  createApp(store, options).listen(port, host, () => {
     console.log(`Pharma ERP running at http://localhost:${port} (listening on ${host})`);
   });
 }

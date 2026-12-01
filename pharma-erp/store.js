@@ -102,31 +102,38 @@ CREATE INDEX IF NOT EXISTS payments_party ON payments(party_id);
 const round2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
 
 function text(value, label, { max = 200, required = false } = {}) {
+  if (value !== undefined && value !== null && !['string', 'number'].includes(typeof value)) {
+    throw new ValidationError(`${label} must be text.`);
+  }
   const s = value === undefined || value === null ? '' : String(value).trim();
   if (required && !s) throw new ValidationError(`${label} is required.`);
   if (s.length > max) throw new ValidationError(`${label} must be ${max} characters or fewer.`);
   return s;
 }
 
+// Accepts real numbers and plain decimal strings only (no "0x10", true or [5]).
 function number(value, label, { min = 0, max = 1e9, integer = false, fallback } = {}) {
   if ((value === undefined || value === null || value === '') && fallback !== undefined) return fallback;
-  const n = Number(value);
-  if (value === '' || value === null || !Number.isFinite(n)) throw new ValidationError(`${label} must be a number.`);
+  const plain = typeof value === 'number' || (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim()));
+  const n = plain ? Number(value) : NaN;
+  if (!Number.isFinite(n)) throw new ValidationError(`${label} must be a number.`);
   if (integer && !Number.isInteger(n)) throw new ValidationError(`${label} must be a whole number.`);
   if (n < min || n > max) throw new ValidationError(`${label} must be between ${min} and ${max}.`);
   return n;
 }
 
+// A real calendar date (so not 30 February) in a sensible range.
 function isoDate(value, label = 'Date') {
-  const s = String(value ?? '');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s) || Number.isNaN(Date.parse(s))) {
+  const s = typeof value === 'string' ? value : '';
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(s) ? new Date(`${s}T00:00:00Z`) : null;
+  if (!parsed || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== s || s < '2000-01-01' || s > '2100-12-31') {
     throw new ValidationError(`${label} must be a valid date.`);
   }
   return s;
 }
 
 function expiryMonth(value) {
-  const s = String(value ?? '');
+  const s = typeof value === 'string' ? value : '';
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(s)) throw new ValidationError('Expiry must be a month and year.');
   return s;
 }
@@ -144,8 +151,17 @@ function lines(value) {
   return value;
 }
 
-export const monthOf = date => date.toISOString().slice(0, 7);
-export const today = () => new Date().toISOString().slice(0, 10);
+// "Today" for the business, not for UTC: at 2 a.m. in India it is still
+// yesterday in UTC, which would hide today's sales and let a batch that
+// expired last month be sold. Set BUSINESS_TZ to change the zone.
+const dayFormat = new Intl.DateTimeFormat('en-CA', {
+  timeZone: process.env.BUSINESS_TZ || 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+export const businessDate = (now = new Date()) => dayFormat.format(now);
+export const monthOf = now => businessDate(now).slice(0, 7);
+
+// Treat % and _ typed into a search box as ordinary characters.
+const like = q => `%${String(q ?? '').replace(/[\\%_]/g, c => `\\${c}`)}%`;
 
 // ── store ─────────────────────────────────────────────────────────────────
 export function openStore(path = ':memory:') {
@@ -237,7 +253,7 @@ export function openStore(path = ':memory:') {
     hasUsers: () => Boolean(get('SELECT 1 AS x FROM users LIMIT 1')),
     listUsers: () => all('SELECT id, username, name, role, active FROM users ORDER BY username'),
     getUser: id => get('SELECT id, username, name, role, active FROM users WHERE id = ?', id) ?? null,
-    getCredentials: username => get('SELECT id, hash, salt, active FROM users WHERE username = ?', String(username ?? '')) ?? null,
+    getCredentials: username => get('SELECT id, hash, salt, active FROM users WHERE username = ?', typeof username === 'string' ? username : '') ?? null,
     getCredentialsById: id => get('SELECT id, hash, salt, active FROM users WHERE id = ?', id) ?? null,
     createUser(input, hash, salt) {
       const username = text(input.username, 'Username', { required: true, max: 40 });
@@ -267,11 +283,16 @@ export function openStore(path = ':memory:') {
     },
 
     getCompany: () => get('SELECT name, address, state, gstin, dl_no, phone FROM company WHERE id = 1'),
+    // Checks company details without saving them.
+    validCompany: input => ({
+      name: text(input.name, 'Business name', { required: true }), address: text(input.address, 'Address', { max: 400 }),
+      state: text(input.state, 'State', { max: 60 }), gstin: text(input.gstin, 'GSTIN', { max: 20 }).toUpperCase(),
+      dl_no: text(input.dl_no, 'Drug licence no.', { max: 80 }), phone: text(input.phone, 'Phone', { max: 30 }),
+    }),
     saveCompany(input) {
+      const c = this.validCompany(input);
       run('UPDATE company SET name = ?, address = ?, state = ?, gstin = ?, dl_no = ?, phone = ? WHERE id = 1',
-        text(input.name, 'Business name', { required: true }), text(input.address, 'Address', { max: 400 }),
-        text(input.state, 'State', { max: 60 }), text(input.gstin, 'GSTIN', { max: 20 }).toUpperCase(),
-        text(input.dl_no, 'Drug licence no.', { max: 80 }), text(input.phone, 'Phone', { max: 30 }));
+        c.name, c.address, c.state, c.gstin, c.dl_no, c.phone);
       return this.getCompany();
     },
 
@@ -280,8 +301,8 @@ export function openStore(path = ':memory:') {
       return all(`
         SELECT i.*, COALESCE(SUM(b.qty), 0) AS stock
         FROM items i LEFT JOIN batches b ON b.item_id = i.id
-        WHERE i.name LIKE ? OR i.manufacturer LIKE ?
-        GROUP BY i.id ORDER BY i.name LIMIT 100`, `%${q}%`, `%${q}%`);
+        WHERE i.name LIKE ? ESCAPE '\\' OR i.manufacturer LIKE ? ESCAPE '\\'
+        GROUP BY i.id ORDER BY i.name LIMIT 100`, like(q), like(q));
     },
     saveItem(input, id) {
       const values = [
@@ -312,7 +333,7 @@ export function openStore(path = ':memory:') {
     listParties(type, q = '') {
       if (type !== 'customer' && type !== 'supplier') throw new ValidationError('Party type must be customer or supplier.');
       return all(`SELECT p.*, ${BALANCE} AS balance FROM parties p
-                  WHERE p.type = ? AND p.name LIKE ? ORDER BY p.name LIMIT 100`, type, `%${q}%`)
+                  WHERE p.type = ? AND p.name LIKE ? ESCAPE '\\' ORDER BY p.name LIMIT 100`, type, like(q))
         .map(p => ({ ...p, balance: round2(p.balance) }));
     },
     saveParty(input, id) {
@@ -705,8 +726,8 @@ export function openStore(path = ':memory:') {
         SELECT i.id, i.name, i.manufacturer, i.pack, i.reorder_level, COALESCE(SUM(b.qty), 0) AS stock,
                COALESCE(SUM(b.qty * b.purchase_rate), 0) AS value, MIN(CASE WHEN b.qty > 0 THEN b.expiry END) AS next_expiry
         FROM items i LEFT JOIN batches b ON b.item_id = i.id
-        WHERE i.name LIKE ? OR i.manufacturer LIKE ?
-        GROUP BY i.id ORDER BY i.name LIMIT 200`, `%${q}%`, `%${q}%`)
+        WHERE i.name LIKE ? ESCAPE '\\' OR i.manufacturer LIKE ? ESCAPE '\\'
+        GROUP BY i.id ORDER BY i.name LIMIT 200`, like(q), like(q))
         .map(row => ({ ...row, value: round2(row.value) }));
     },
     lowStock() {
@@ -724,11 +745,15 @@ export function openStore(path = ':memory:') {
                   WHERE b.qty > 0 AND b.expiry <= ? ORDER BY b.expiry, i.name LIMIT 500`, monthOf(horizon))
         .map(row => ({ ...row, expired: row.expiry < current, value: round2(row.qty * row.purchase_rate) }));
     },
+    // Every party with a balance (the party search above stops at 100 rows).
     outstanding(type) {
-      return this.listParties(type).filter(p => p.balance !== 0).sort((a, b) => b.balance - a.balance);
+      if (type !== 'customer' && type !== 'supplier') throw new ValidationError('Party type must be customer or supplier.');
+      return all(`SELECT p.*, ${BALANCE} AS balance FROM parties p WHERE p.type = ?`, type)
+        .map(p => ({ ...p, balance: round2(p.balance) }))
+        .filter(p => p.balance !== 0).sort((x, y) => y.balance - x.balance || x.name.localeCompare(y.name));
     },
     dashboard(now = new Date()) {
-      const day = now.toISOString().slice(0, 10);
+      const day = businessDate(now);
       const sum = (sql, ...params) => round2(get(sql, ...params).v ?? 0);
       const expiry = this.expiryReport(90, now);
       return {
