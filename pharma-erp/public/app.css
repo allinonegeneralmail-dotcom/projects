@@ -168,6 +168,10 @@ input, select, textarea {
 
 textarea { min-height: 72px; resize: vertical; }
 
+.block { display: block; }
+.btn.small { min-height: 44px; padding: 0 12px; font-size: 14px; }
+.return-qty { width: 128px; text-align: left; }
+
 .check { display: flex; align-items: center; gap: 12px; min-height: 44px; }
 .check input { flex: none; width: 20px; height: 20px; min-height: 0; padding: 0; accent-color: var(--accent); }
 

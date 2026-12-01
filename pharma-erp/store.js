@@ -107,6 +107,13 @@ CREATE INDEX IF NOT EXISTS payments_party ON payments(party_id);
 // ── validation ────────────────────────────────────────────────────────────
 const round2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
 
+// Money is worked out in whole paise so that half-paisa cases round the way a
+// calculator would (42.70 at 5% is 2.14, not 2.13).
+const paise = n => Math.round(n * 100);
+const lineAmount = (qty, rate, disc = 0) => Math.round(qty * paise(rate) * (100 - disc) / 100) / 100;
+const taxOn = (taxable, gstRate) => Math.round(paise(taxable) * gstRate / 100) / 100;
+const showExpiry = ym => `${ym.slice(5)}/${ym.slice(0, 4)}`;
+
 function text(value, label, { max = 200, required = false } = {}) {
   if (value !== undefined && value !== null && !['string', 'number'].includes(typeof value)) {
     throw new ValidationError(`${label} must be text.`);
@@ -189,6 +196,18 @@ export function openStore(path = ':memory:') {
   addColumn('parties', 'credit_limit', 'REAL NOT NULL DEFAULT 0');
   addColumn('sales', 'cancelled', 'INTEGER NOT NULL DEFAULT 0');
   addColumn('purchases', 'cancelled', 'INTEGER NOT NULL DEFAULT 0');
+  // Average unit cost actually paid (free goods spread over the bill), kept
+  // apart from purchase_rate so later bills don't rewrite past profit.
+  addColumn('batches', 'cost', 'REAL');
+  addColumn('sale_lines', 'cost', 'REAL');
+  addColumn('returns', 'source_id', 'INTEGER');
+  addColumn('return_lines', 'source_line_id', 'INTEGER');
+  for (const table of ['sales', 'purchases', 'returns', 'payments']) {
+    addColumn(table, 'created_by', 'INTEGER');
+    addColumn(table, 'created_at', "TEXT NOT NULL DEFAULT ''");
+    addColumn(table, 'client_ref', 'TEXT'); // set by the app so a retried save isn't entered twice
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${table}_client_ref ON ${table}(client_ref) WHERE client_ref IS NOT NULL`);
+  }
   if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth'").get()) {
     db.exec(`INSERT INTO users (username, name, role, hash, salt)
              SELECT 'admin', 'Owner', 'admin', hash, salt FROM auth
@@ -240,6 +259,14 @@ export function openStore(path = ':memory:') {
     if (!row) throw new ValidationError('Item not found.');
     return row;
   }
+
+  const COST = 'COALESCE(b.cost, b.purchase_rate)';
+  const stamp = meta => [meta?.userId ?? null, new Date().toISOString()];
+  const clientRef = input => text(input.client_ref, 'Reference', { max: 64 }) || null;
+  // The id of the record an earlier attempt at this same save already created, if any.
+  const savedAs = (table, ref) => (ref ? get(`SELECT id FROM ${table} WHERE client_ref = ?`, ref)?.id ?? null : null);
+  const returnedSql = kind => `(SELECT COALESCE(SUM(rl.qty), 0) FROM return_lines rl JOIN returns r ON r.id = rl.return_id
+                               WHERE r.kind = '${kind}' AND rl.source_line_id = l.id) AS returned`;
 
   const BALANCE = `
     p.opening_balance
@@ -342,15 +369,17 @@ export function openStore(path = ':memory:') {
                   WHERE p.type = ? AND p.name LIKE ? ESCAPE '\\' ORDER BY p.name LIMIT 100`, type, like(q))
         .map(p => ({ ...p, balance: round2(p.balance) }));
     },
-    saveParty(input, id) {
-      const type = id ? party(id).type : input.type;
+    // Opening balance and credit limit move money, so only an admin may set them.
+    saveParty(input, id, { admin = true } = {}) {
+      const existing = id ? party(id) : null;
+      const type = existing ? existing.type : input.type;
       if (type !== 'customer' && type !== 'supplier') throw new ValidationError('Party type must be customer or supplier.');
       const values = [
         text(input.name, 'Name', { required: true }), text(input.phone, 'Phone', { max: 30 }),
         text(input.address, 'Address', { max: 400 }), text(input.state, 'State', { max: 60 }),
         text(input.gstin, 'GSTIN', { max: 20 }).toUpperCase(), text(input.dl_no, 'Drug licence no.', { max: 80 }),
-        number(input.opening_balance, 'Opening balance', { min: -1e9, fallback: 0 }),
-        number(input.credit_limit, 'Credit limit', { fallback: 0 }),
+        admin ? number(input.opening_balance, 'Opening balance', { min: -1e9, fallback: 0 }) : existing?.opening_balance ?? 0,
+        admin ? number(input.credit_limit, 'Credit limit', { fallback: 0 }) : existing?.credit_limit ?? 0,
       ];
       return unique(() => {
         if (id) {
@@ -368,25 +397,32 @@ export function openStore(path = ':memory:') {
     ledger(partyId) {
       const p = party(partyId);
       const bills = p.type === 'customer'
-        ? all(`SELECT date, 'Sale ' || invoice_no AS detail, total AS debit, 0 AS credit, 'sales/' || id AS link, id FROM sales WHERE customer_id = ? AND cancelled = 0`, p.id)
-        : all(`SELECT date, 'Purchase ' || bill_no AS detail, total AS debit, 0 AS credit, 'purchases/' || id AS link, id FROM purchases WHERE supplier_id = ? AND cancelled = 0`, p.id);
+        ? all(`SELECT date, 'Sale ' || invoice_no AS detail, total AS debit, 0 AS credit, 'sales/' || id AS link, id, created_at FROM sales WHERE customer_id = ? AND cancelled = 0`, p.id)
+        : all(`SELECT date, 'Purchase ' || bill_no AS detail, total AS debit, 0 AS credit, 'purchases/' || id AS link, id, created_at FROM purchases WHERE supplier_id = ? AND cancelled = 0`, p.id);
       const paid = all(`SELECT date, CASE WHEN note = '' THEN mode ELSE mode || ' · ' || note END AS detail,
-                               0 AS debit, amount AS credit, NULL AS link, id FROM payments WHERE party_id = ?`, p.id)
+                               0 AS debit, amount AS credit, NULL AS link, id, id AS payment_id, created_at FROM payments WHERE party_id = ?`, p.id)
         .map(row => ({ ...row, detail: `${p.type === 'customer' ? 'Receipt' : 'Payment'} (${row.detail})` }));
       const returned = all(`SELECT date, CASE WHEN kind = 'sale' THEN 'Sales return ' ELSE 'Purchase return ' END || note_no AS detail,
-                                   0 AS debit, total AS credit, 'returns/' || id AS link, id FROM returns WHERE party_id = ?`, p.id);
+                                   0 AS debit, total AS credit, 'returns/' || id AS link, id, created_at FROM returns WHERE party_id = ?`, p.id);
       let balance = p.opening_balance;
       const entries = [...bills, ...returned, ...paid]
-        .sort((a, b) => a.date.localeCompare(b.date) || a.debit - b.debit || a.id - b.id)
-        .map(({ id, ...entry }) => ({ ...entry, balance: (balance = round2(balance + entry.debit - entry.credit)) }));
+        // Within a day, in the order things were entered (bills first for older records with no time).
+        .sort((a, b) => a.date.localeCompare(b.date) || a.created_at.localeCompare(b.created_at) || b.debit - a.debit || a.id - b.id)
+        .map(({ id, created_at: _at, ...entry }) => ({ ...entry, balance: (balance = round2(balance + entry.debit - entry.credit)) }));
       return { party: p, opening: p.opening_balance, entries, balance: round2(balance) };
     },
 
     // ── purchases ──
-    createPurchase(input) {
+    createPurchase(input, meta) {
+      const ref = clientRef(input);
+      const saved = savedAs('purchases', ref);
+      if (saved) return this.getPurchase(saved);
       const supplier = party(input.supplier_id, 'supplier');
       const billNo = text(input.bill_no, 'Bill no.', { required: true, max: 40 });
       const date = isoDate(input.date);
+      if (get('SELECT 1 AS x FROM purchases WHERE supplier_id = ? AND bill_no = ? COLLATE NOCASE AND cancelled = 0', supplier.id, billNo)) {
+        throw new ValidationError(`Bill ${billNo} from ${supplier.name} is already entered. Open it under Purchases; if it was entered wrongly, cancel it first.`);
+      }
       return transaction(() => {
         const prepared = lines(input.lines).map((line, index) => {
           const n = `Line ${index + 1}`;
@@ -394,13 +430,14 @@ export function openStore(path = ':memory:') {
           const qty = number(line.qty, `${n} quantity`, { min: 0, max: 1e6, integer: true });
           const free = number(line.free, `${n} free quantity`, { max: 1e6, integer: true, fallback: 0 });
           if (qty + free < 1) throw new ValidationError(`${n} needs a quantity.`);
-          const rate = number(line.rate, `${n} purchase rate`, { max: 1e7 });
-          const mrp = number(line.mrp, `${n} MRP`, { max: 1e7 });
-          const saleRate = number(line.sale_rate, `${n} sale rate`, { max: 1e7, fallback: rate });
+          const rate = round2(number(line.rate, `${n} purchase rate`, { max: 1e7 }));
+          const mrp = round2(number(line.mrp, `${n} MRP`, { max: 1e7 }));
+          const saleRate = line.sale_rate === undefined || line.sale_rate === null || line.sale_rate === ''
+            ? null : round2(number(line.sale_rate, `${n} sale rate`, { max: 1e7 }));
           const gst = number(line.gst_rate, `${n} GST %`, { max: 28, fallback: it.gst_rate });
-          const taxable = round2(qty * rate);
+          const taxable = lineAmount(qty, rate);
           return {
-            it, qty, free, rate, mrp, saleRate, gst, taxable, tax: round2(taxable * gst / 100),
+            n, it, qty, free, rate, mrp, saleRate, gst, taxable, tax: taxOn(taxable, gst),
             batchNo: text(line.batch_no, `${n} batch no.`, { required: true, max: 40 }),
             expiry: expiryMonth(line.expiry),
           };
@@ -408,21 +445,47 @@ export function openStore(path = ':memory:') {
         const taxable = round2(prepared.reduce((s, l) => s + l.taxable, 0));
         const tax = round2(prepared.reduce((s, l) => s + l.tax, 0));
         const { lastInsertRowid } = run(
-          'INSERT INTO purchases (supplier_id, bill_no, date, taxable, tax, total) VALUES (?, ?, ?, ?, ?, ?)',
-          supplier.id, billNo, date, taxable, tax, round2(taxable + tax));
+          'INSERT INTO purchases (supplier_id, bill_no, date, taxable, tax, total, created_by, created_at, client_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          supplier.id, billNo, date, taxable, tax, round2(taxable + tax), ...stamp(meta), ref);
         const purchaseId = Number(lastInsertRowid);
         for (const l of prepared) {
-          run(`INSERT INTO batches (item_id, batch_no, expiry, mrp, purchase_rate, sale_rate, qty) VALUES (?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT (item_id, batch_no) DO UPDATE SET
-                 expiry = excluded.expiry, mrp = excluded.mrp, purchase_rate = excluded.purchase_rate,
-                 sale_rate = excluded.sale_rate, qty = qty + excluded.qty`,
-            l.it.id, l.batchNo, l.expiry, l.mrp, l.rate, l.saleRate, l.qty + l.free);
-          const batch = get('SELECT id FROM batches WHERE item_id = ? AND batch_no = ?', l.it.id, l.batchNo);
+          const units = l.qty + l.free;
+          const unitCost = l.taxable / units;
+          let batch = get('SELECT * FROM batches WHERE item_id = ? AND batch_no = ?', l.it.id, l.batchNo);
+          if (batch) {
+            // More of a batch we already hold: add to it, but never let a bill
+            // quietly change what the batch is (that could make expired stock sellable).
+            if (batch.expiry !== l.expiry) {
+              throw new ValidationError(`${l.n}: batch ${batch.batch_no} of ${l.it.name} is already recorded with expiry ${showExpiry(batch.expiry)}. Check the batch number and expiry on the bill.`);
+            }
+            if (batch.mrp !== l.mrp) {
+              throw new ValidationError(`${l.n}: batch ${batch.batch_no} of ${l.it.name} is already recorded with MRP ${batch.mrp}. Check the batch number and MRP on the bill.`);
+            }
+            const held = batch.qty;
+            const cost = (held * (batch.cost ?? batch.purchase_rate) + units * unitCost) / (held + units);
+            run('UPDATE batches SET qty = qty + ?, cost = ?, purchase_rate = ?, sale_rate = ? WHERE id = ?',
+              units, cost, l.rate, l.saleRate ?? batch.sale_rate, batch.id);
+          } else {
+            const { lastInsertRowid: batchId } = run(
+              'INSERT INTO batches (item_id, batch_no, expiry, mrp, purchase_rate, sale_rate, qty, cost) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+              l.it.id, l.batchNo, l.expiry, l.mrp, l.rate, l.saleRate ?? l.rate, units, unitCost);
+            batch = { id: Number(batchId) };
+          }
           run(`INSERT INTO purchase_lines (purchase_id, item_id, batch_id, qty, free, rate, gst_rate, taxable, tax)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, purchaseId, l.it.id, batch.id, l.qty, l.free, l.rate, l.gst, l.taxable, l.tax);
         }
         return this.getPurchase(purchaseId);
       });
+    },
+    // Fix a batch's selling price, MRP or expiry (for example after a typing mistake).
+    updateBatch(id, input) {
+      const batch = get('SELECT * FROM batches WHERE id = ?', number(id, 'Batch', { integer: true }));
+      if (!batch) throw new ValidationError('Batch not found.');
+      run('UPDATE batches SET sale_rate = ?, mrp = ?, expiry = ? WHERE id = ?',
+        round2(number(input.sale_rate, 'Sale rate', { max: 1e7, fallback: batch.sale_rate })),
+        round2(number(input.mrp, 'MRP', { max: 1e7, fallback: batch.mrp })),
+        input.expiry === undefined || input.expiry === '' ? batch.expiry : expiryMonth(input.expiry), batch.id);
+      return get('SELECT * FROM batches WHERE id = ?', batch.id);
     },
     listPurchases() {
       return all(`SELECT pu.id, pu.bill_no, pu.date, pu.total, pu.cancelled, p.name AS party
@@ -434,14 +497,17 @@ export function openStore(path = ':memory:') {
       return {
         ...purchase,
         party: party(purchase.supplier_id),
-        lines: all(`SELECT l.*, i.name AS item, i.pack, i.hsn, b.batch_no, b.expiry, b.mrp
+        lines: all(`SELECT l.*, i.name AS item, i.pack, i.hsn, b.batch_no, b.expiry, b.mrp, b.qty AS in_stock, ${returnedSql('purchase')}
                     FROM purchase_lines l JOIN items i ON i.id = l.item_id JOIN batches b ON b.id = l.batch_id
                     WHERE l.purchase_id = ? ORDER BY l.id`, purchase.id),
       };
     },
 
     // ── sales ──
-    createSale(input, now = new Date()) {
+    createSale(input, now = new Date(), meta) {
+      const ref = clientRef(input);
+      const saved = savedAs('sales', ref);
+      if (saved) return this.getSale(saved);
       const customer = party(input.customer_id, 'customer');
       const date = isoDate(input.date);
       const company = this.getCompany();
@@ -457,10 +523,10 @@ export function openStore(path = ':memory:') {
           const free = number(line.free, `${n} free quantity`, { max: 1e6, integer: true, fallback: 0 });
           if (qty + free < 1) throw new ValidationError(`${n} needs a quantity.`);
           if (batch.expiry < monthOf(now)) throw new ValidationError(`${n}: ${it.name} batch ${batch.batch_no} has expired.`);
-          const rate = number(line.rate, `${n} rate`, { max: 1e7, fallback: batch.sale_rate });
+          const rate = round2(number(line.rate, `${n} rate`, { max: 1e7, fallback: batch.sale_rate }));
           const disc = number(line.disc, `${n} discount %`, { max: 100, fallback: 0 });
-          const taxable = round2(qty * rate * (1 - disc / 100));
-          return { batch, it, qty, free, rate, disc, taxable, tax: round2(taxable * it.gst_rate / 100) };
+          const taxable = lineAmount(qty, rate, disc);
+          return { batch, it, qty, free, rate, disc, taxable, tax: taxOn(taxable, it.gst_rate) };
         });
         // Several lines may draw on one batch, so check stock per batch in total.
         const needed = new Map();
@@ -474,14 +540,15 @@ export function openStore(path = ':memory:') {
         const tax = round2(prepared.reduce((s, l) => s + l.tax, 0));
         const next = (get('SELECT COALESCE(MAX(id), 0) + 1 AS n FROM sales').n);
         const { lastInsertRowid } = run(
-          'INSERT INTO sales (invoice_no, customer_id, date, interstate, taxable, tax, total) VALUES (?, ?, ?, ?, ?, ?, ?)',
-          `INV-${String(next).padStart(5, '0')}`, customer.id, date, interstate, taxable, tax, round2(taxable + tax));
+          'INSERT INTO sales (invoice_no, customer_id, date, interstate, taxable, tax, total, created_by, created_at, client_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          `INV-${String(next).padStart(5, '0')}`, customer.id, date, interstate, taxable, tax, round2(taxable + tax), ...stamp(meta), ref);
         const saleId = Number(lastInsertRowid);
         for (const l of prepared) {
           run('UPDATE batches SET qty = qty - ? WHERE id = ?', l.qty + l.free, l.batch.id);
-          run(`INSERT INTO sale_lines (sale_id, item_id, batch_id, qty, free, rate, disc, gst_rate, taxable, tax)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            saleId, l.it.id, l.batch.id, l.qty, l.free, l.rate, l.disc, l.it.gst_rate, l.taxable, l.tax);
+          run(`INSERT INTO sale_lines (sale_id, item_id, batch_id, qty, free, rate, disc, gst_rate, taxable, tax, cost)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            saleId, l.it.id, l.batch.id, l.qty, l.free, l.rate, l.disc, l.it.gst_rate, l.taxable, l.tax,
+            l.batch.cost ?? l.batch.purchase_rate);
         }
         return this.getSale(saleId);
       });
@@ -496,7 +563,7 @@ export function openStore(path = ':memory:') {
       return {
         ...sale,
         party: party(sale.customer_id),
-        lines: all(`SELECT l.*, i.name AS item, i.pack, i.hsn, b.batch_no, b.expiry, b.mrp
+        lines: all(`SELECT l.*, i.name AS item, i.pack, i.hsn, b.batch_no, b.expiry, b.mrp, ${returnedSql('sale')}
                     FROM sale_lines l JOIN items i ON i.id = l.item_id JOIN batches b ON b.id = l.batch_id
                     WHERE l.sale_id = ? ORDER BY l.id`, sale.id),
       };
@@ -630,6 +697,9 @@ export function openStore(path = ':memory:') {
         const sale = this.getSale(id);
         if (!sale) throw new ValidationError('Sale not found.');
         if (sale.cancelled) throw new ValidationError('This invoice is already cancelled.');
+        if (get("SELECT 1 AS x FROM returns WHERE kind = 'sale' AND source_id = ?", sale.id)) {
+          throw new ValidationError('Goods have been returned against this invoice, so it can’t be cancelled. Record a return for the remaining items instead.');
+        }
         for (const l of sale.lines) run('UPDATE batches SET qty = qty + ? WHERE id = ?', l.qty + l.free, l.batch_id);
         run('UPDATE sales SET cancelled = 1 WHERE id = ?', sale.id);
         return this.getSale(sale.id);
@@ -640,6 +710,9 @@ export function openStore(path = ':memory:') {
         const purchase = this.getPurchase(id);
         if (!purchase) throw new ValidationError('Purchase not found.');
         if (purchase.cancelled) throw new ValidationError('This purchase is already cancelled.');
+        if (get("SELECT 1 AS x FROM returns WHERE kind = 'purchase' AND source_id = ?", purchase.id)) {
+          throw new ValidationError('Goods have been returned against this purchase, so it can’t be cancelled. Record a return for the remaining items instead.');
+        }
         const needed = new Map();
         for (const l of purchase.lines) needed.set(l.batch_id, (needed.get(l.batch_id) ?? 0) + l.qty + l.free);
         for (const [batchId, qty] of needed) {
@@ -655,47 +728,61 @@ export function openStore(path = ':memory:') {
     },
 
     // ── returns ── (sale return = credit note, purchase return = debit note)
-    createReturn(input) {
+    // A return is always made against the invoice or purchase bill the goods
+    // came on: quantity is capped at what that bill still has un-returned, and
+    // the price and GST rate are the ones on that bill.
+    createReturn(input, meta) {
+      const ref = clientRef(input);
+      const saved = savedAs('returns', ref);
+      if (saved) return this.getReturn(saved);
       const kind = input.kind === 'purchase' ? 'purchase' : input.kind === 'sale' ? 'sale' : null;
       if (!kind) throw new ValidationError('Return type must be sale or purchase.');
-      const p = party(input.party_id, kind === 'sale' ? 'customer' : 'supplier');
+      const sale = kind === 'sale';
       const date = isoDate(input.date);
       const reason = text(input.reason, 'Reason', { max: 100 });
       // Goods back from a customer may be unsaleable (expired, damaged); then stock is not increased.
-      const restock = kind === 'purchase' || input.restock !== false ? 1 : 0;
+      const restock = !sale || input.restock !== false ? 1 : 0;
       return transaction(() => {
+        const source = sale ? this.getSale(input.source_id) : this.getPurchase(input.source_id);
+        if (!source) throw new ValidationError(sale ? 'Invoice not found.' : 'Purchase bill not found.');
+        if (source.cancelled) throw new ValidationError(`This ${sale ? 'invoice' : 'purchase'} was cancelled, so nothing can be returned against it.`);
+        if (date < source.date) throw new ValidationError(`The return date can’t be before the ${sale ? 'invoice' : 'bill'} date.`);
+        const left = new Map(source.lines.map(l => [l.id, l.qty - l.returned]));
+        const stock = new Map();
         const prepared = lines(input.lines).map((line, index) => {
           const n = `Line ${index + 1}`;
-          const batch = get('SELECT * FROM batches WHERE id = ?', number(line.batch_id, `${n} batch`, { integer: true }));
-          if (!batch) throw new ValidationError(`${n}: batch not found.`);
-          const it = item(batch.item_id);
+          const src = source.lines.find(l => l.id === Number(line.line_id));
+          if (!src) throw new ValidationError(`${n} is not on this ${sale ? 'invoice' : 'bill'}.`);
           const qty = number(line.qty, `${n} quantity`, { min: 1, max: 1e6, integer: true });
-          const rate = number(line.rate, `${n} rate`, { max: 1e7, fallback: kind === 'sale' ? batch.sale_rate : batch.purchase_rate });
-          const taxable = round2(qty * rate);
-          return { batch, it, qty, rate, taxable, tax: round2(taxable * it.gst_rate / 100) };
-        });
-        if (kind === 'purchase') {
-          const needed = new Map();
-          for (const l of prepared) needed.set(l.batch.id, (needed.get(l.batch.id) ?? 0) + l.qty);
-          for (const l of prepared) {
-            if (needed.get(l.batch.id) > l.batch.qty) {
-              throw new ValidationError(`Only ${l.batch.qty} of ${l.it.name} batch ${l.batch.batch_no} in stock.`);
-            }
+          if (qty > left.get(src.id)) {
+            throw new ValidationError(left.get(src.id) > 0
+              ? `Only ${left.get(src.id)} of ${src.item} batch ${src.batch_no} can still be returned on this ${sale ? 'invoice' : 'bill'}.`
+              : `All of ${src.item} batch ${src.batch_no} on this ${sale ? 'invoice' : 'bill'} has already been returned.`);
           }
-        }
+          left.set(src.id, left.get(src.id) - qty);
+          if (!sale) {
+            const held = stock.get(src.batch_id) ?? src.in_stock;
+            if (qty > held) throw new ValidationError(`Only ${held} of ${src.item} batch ${src.batch_no} is in stock to send back.`);
+            stock.set(src.batch_id, held - qty);
+          }
+          const taxable = Math.round(paise(src.taxable) * qty / src.qty) / 100;
+          return { src, qty, rate: round2(src.taxable / src.qty), taxable, tax: taxOn(taxable, src.gst_rate) };
+        });
         const taxable = round2(prepared.reduce((s, l) => s + l.taxable, 0));
         const tax = round2(prepared.reduce((s, l) => s + l.tax, 0));
         const next = get('SELECT COUNT(*) + 1 AS n FROM returns WHERE kind = ?', kind).n;
         const { lastInsertRowid } = run(
-          'INSERT INTO returns (kind, note_no, party_id, date, reason, restock, taxable, tax, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          kind, `${kind === 'sale' ? 'CN' : 'DN'}-${String(next).padStart(5, '0')}`, p.id, date, reason, restock,
-          taxable, tax, round2(taxable + tax));
+          `INSERT INTO returns (kind, note_no, party_id, date, reason, restock, taxable, tax, total, source_id, created_by, created_at, client_ref)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          kind, `${sale ? 'CN' : 'DN'}-${String(next).padStart(5, '0')}`, source.party.id, date, reason, restock,
+          taxable, tax, round2(taxable + tax), source.id, ...stamp(meta), ref);
         const returnId = Number(lastInsertRowid);
         for (const l of prepared) {
-          if (kind === 'purchase') run('UPDATE batches SET qty = qty - ? WHERE id = ?', l.qty, l.batch.id);
-          else if (restock) run('UPDATE batches SET qty = qty + ? WHERE id = ?', l.qty, l.batch.id);
-          run(`INSERT INTO return_lines (return_id, item_id, batch_id, qty, rate, gst_rate, taxable, tax)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, returnId, l.it.id, l.batch.id, l.qty, l.rate, l.it.gst_rate, l.taxable, l.tax);
+          if (!sale) run('UPDATE batches SET qty = qty - ? WHERE id = ?', l.qty, l.src.batch_id);
+          else if (restock) run('UPDATE batches SET qty = qty + ? WHERE id = ?', l.qty, l.src.batch_id);
+          run(`INSERT INTO return_lines (return_id, item_id, batch_id, qty, rate, gst_rate, taxable, tax, source_line_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            returnId, l.src.item_id, l.src.batch_id, l.qty, l.rate, l.src.gst_rate, l.taxable, l.tax, l.src.id);
         }
         return this.getReturn(returnId);
       });
@@ -707,8 +794,12 @@ export function openStore(path = ':memory:') {
     getReturn(id) {
       const ret = get('SELECT * FROM returns WHERE id = ?', number(id, 'Return', { integer: true }));
       if (!ret) return null;
+      const source = ret.source_id && get(ret.kind === 'sale'
+        ? "SELECT id, invoice_no AS number, 'sales' AS path FROM sales WHERE id = ?"
+        : "SELECT id, bill_no AS number, 'purchases' AS path FROM purchases WHERE id = ?", ret.source_id);
       return {
         ...ret,
+        source: source ?? null,
         party: party(ret.party_id),
         lines: all(`SELECT l.*, 0 AS free, i.name AS item, i.pack, i.hsn, b.batch_no, b.expiry, b.mrp
                     FROM return_lines l JOIN items i ON i.id = l.item_id JOIN batches b ON b.id = l.batch_id
@@ -717,13 +808,24 @@ export function openStore(path = ':memory:') {
     },
 
     // ── payments ──
-    createPayment(input) {
+    createPayment(input, meta) {
+      const ref = clientRef(input);
+      const saved = savedAs('payments', ref);
+      if (saved) return get('SELECT * FROM payments WHERE id = ?', saved);
       const p = party(input.party_id);
       const mode = text(input.mode, 'Mode', { max: 20 }) || 'cash';
       if (!['cash', 'bank', 'upi', 'cheque'].includes(mode)) throw new ValidationError('Choose a payment mode.');
-      const { lastInsertRowid } = run('INSERT INTO payments (party_id, date, amount, mode, note) VALUES (?, ?, ?, ?, ?)',
-        p.id, isoDate(input.date), number(input.amount, 'Amount', { min: 0.01 }), mode, text(input.note, 'Note'));
+      const { lastInsertRowid } = run(
+        'INSERT INTO payments (party_id, date, amount, mode, note, created_by, created_at, client_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        p.id, isoDate(input.date), round2(number(input.amount, 'Amount', { min: 0.01 })), mode, text(input.note, 'Note'), ...stamp(meta), ref);
       return get('SELECT * FROM payments WHERE id = ?', Number(lastInsertRowid));
+    },
+    // Remove a receipt or payment entered by mistake.
+    deletePayment(id) {
+      const payment = get('SELECT * FROM payments WHERE id = ?', number(id, 'Payment', { integer: true }));
+      if (!payment) throw new ValidationError('That receipt or payment no longer exists.');
+      run('DELETE FROM payments WHERE id = ?', payment.id);
+      return payment;
     },
 
     // ── accounting ── (expenses, cash and bank book, day book, profit and loss)
@@ -828,7 +930,7 @@ export function openStore(path = ':memory:') {
     stockReport(q = '') {
       return all(`
         SELECT i.id, i.name, i.manufacturer, i.pack, i.reorder_level, COALESCE(SUM(b.qty), 0) AS stock,
-               COALESCE(SUM(b.qty * b.purchase_rate), 0) AS value, MIN(CASE WHEN b.qty > 0 THEN b.expiry END) AS next_expiry
+               COALESCE(SUM(b.qty * ${COST}), 0) AS value, MIN(CASE WHEN b.qty > 0 THEN b.expiry END) AS next_expiry
         FROM items i LEFT JOIN batches b ON b.item_id = i.id
         WHERE i.name LIKE ? ESCAPE '\\' OR i.manufacturer LIKE ? ESCAPE '\\'
         GROUP BY i.id ORDER BY i.name LIMIT 200`, like(q), like(q))
@@ -844,10 +946,10 @@ export function openStore(path = ':memory:') {
     expiryReport(days = 90, now = new Date()) {
       const horizon = new Date(now.getTime() + number(days, 'Days', { max: 3650, integer: true }) * 86400000);
       const current = monthOf(now);
-      return all(`SELECT b.id, b.batch_no, b.expiry, b.qty, b.mrp, b.purchase_rate, i.name AS item, i.pack
+      return all(`SELECT b.id, b.batch_no, b.expiry, b.qty, b.mrp, ${COST} AS cost, i.name AS item, i.pack
                   FROM batches b JOIN items i ON i.id = b.item_id
                   WHERE b.qty > 0 AND b.expiry <= ? ORDER BY b.expiry, i.name LIMIT 500`, monthOf(horizon))
-        .map(row => ({ ...row, expired: row.expiry < current, value: round2(row.qty * row.purchase_rate) }));
+        .map(row => ({ ...row, expired: row.expiry < current, value: round2(row.qty * row.cost) }));
     },
     // Every party with a balance (the party search above stops at 100 rows).
     outstanding(type) {
@@ -865,7 +967,7 @@ export function openStore(path = ':memory:') {
         salesMonth: sum('SELECT SUM(total) AS v FROM sales WHERE cancelled = 0 AND date LIKE ?', `${day.slice(0, 7)}%`),
         receivable: sum(`SELECT SUM(${BALANCE}) AS v FROM parties p WHERE p.type = 'customer'`),
         payable: sum(`SELECT SUM(${BALANCE}) AS v FROM parties p WHERE p.type = 'supplier'`),
-        stockValue: sum('SELECT SUM(qty * purchase_rate) AS v FROM batches'),
+        stockValue: sum(`SELECT SUM(b.qty * ${COST}) AS v FROM batches b`),
         expired: expiry.filter(b => b.expired).length,
         expiringSoon: expiry.filter(b => !b.expired).length,
         lowStock: this.lowStock().length,
@@ -914,11 +1016,12 @@ export function openStore(path = ':memory:') {
       addRate(rateRows('purchase_lines', 'purchases', 'purchase_id', 'd.cancelled = 0'), 'purchase', 1);
       addRate(rateRows('return_lines', 'returns', 'return_id', "d.kind = 'purchase'"), 'purchase', -1);
 
-      const margin = get(`SELECT SUM(l.taxable - (l.qty + l.free) * b.purchase_rate) AS v FROM sale_lines l
+      const margin = get(`SELECT SUM(l.taxable - (l.qty + l.free) * COALESCE(l.cost, b.purchase_rate)) AS v FROM sale_lines l
                           JOIN sales d ON d.id = l.sale_id JOIN batches b ON b.id = l.batch_id
                           WHERE d.cancelled = 0 AND d.date BETWEEN ? AND ?`, a, b).v ?? 0;
-      const returnedMargin = get(`SELECT SUM(l.taxable - d.restock * l.qty * b.purchase_rate) AS v FROM return_lines l
+      const returnedMargin = get(`SELECT SUM(l.taxable - d.restock * l.qty * COALESCE(sl.cost, b.purchase_rate)) AS v FROM return_lines l
                                   JOIN returns d ON d.id = l.return_id JOIN batches b ON b.id = l.batch_id
+                                  LEFT JOIN sale_lines sl ON sl.id = l.source_line_id
                                   WHERE d.kind = 'sale' AND d.date BETWEEN ? AND ?`, a, b).v ?? 0;
       return {
         from: a, to: b,

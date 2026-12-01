@@ -49,6 +49,9 @@ const todayIso = () => {
 const showDate = iso => new Date(`${iso}T00:00:00`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 const showExpiry = ym => (ym ? `${ym.slice(5)}/${ym.slice(2, 4)}` : '—');
 const go = path => { location.hash = `#/${path}`; };
+// A random id sent with each save, so a retry after a dropped connection is
+// recognised by the server instead of being entered twice.
+const newRef = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
 const debounce = (fn, ms = 200) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
 const STATES = ['Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 'Delhi', 'Goa', 'Gujarat',
@@ -116,8 +119,10 @@ function form(submitLabel, onSubmit, ...content) {
 
 const input = (name, props = {}) => h('input', { name, autocomplete: 'off', ...props });
 const numberInput = (name, props = {}) => input(name, { type: 'number', inputMode: 'decimal', min: 0, step: 'any', ...props });
-const stateInput = value => h('input', { name: 'state', value: value ?? '', list: 'states', autocomplete: 'off' });
-const statesList = () => h('datalist', { id: 'states' }, STATES.map(s => h('option', { value: s })));
+const stateInput = value => h('select', { name: 'state' },
+  h('option', { value: '' }, 'Choose a state'),
+  [...new Set([...STATES, value].filter(Boolean))].map(st => h('option', { value: st, selected: st === value }, st)));
+const statesList = () => null;
 
 // Search-as-you-type chooser for parties and items.
 function picker({ label, placeholder, search, onPick, emptyHint }) {
@@ -153,10 +158,12 @@ function authScreen(session) {
       h('p', { class: 'muted' }, 'Enter your business details and choose a password. Anyone opening this app will need it.'),
       form('Create account', async data => {
         if (data.password !== data.confirm) throw new ApiError('The two passwords don’t match.');
-        await api('POST', '/setup', { password: data.password, username: data.username, name: data.owner, company: data });
+        await api('POST', '/setup', { password: data.password, username: data.username, name: data.owner, setup_code: data.setup_code, company: data });
         location.hash = '#/';
         boot();
       },
+      session.needsSetupCode && field('Setup code', input('setup_code', { inputMode: 'numeric', autocomplete: 'off' }),
+        'The 6-digit code shown in the Pharma ERP window on the computer running the app.'),
       field('Business name', input('name', { required: true, autocomplete: 'organization' })),
       field('State', stateInput(''), 'Decides whether a bill is charged CGST + SGST or IGST.'), statesList(),
       field('Your name', input('owner', { autocomplete: 'name' })),
@@ -219,7 +226,7 @@ const searchItems = async q => (await api('GET', `/items?q=${encodeURIComponent(
 
 // Shared shell for the sale and purchase entry screens.
 function billForm({ title, back, partyType, partyLabel, partyInfo, extraFields, lineEditor, lineSummary, lineAmounts, submitLabel, submit }) {
-  const state = { party: null, item: null, lines: [] };
+  const state = { party: null, item: null, lines: [], ref: newRef() };
   const partySlot = h('div');
   const editorSlot = h('div', { class: 'stack' });
   const linesSlot = h('div');
@@ -359,7 +366,7 @@ function saleForm() {
     },
     async submit(state, data) {
       const sale = await api('POST', '/sales', {
-        customer_id: state.party.id, date: data.date,
+        customer_id: state.party.id, date: data.date, client_ref: state.ref,
         lines: state.lines.map(l => ({ batch_id: l.batch.id, qty: l.qty, free: l.free, rate: l.rate, disc: l.disc })),
       });
       go(`sales/${sale.id}`);
@@ -389,7 +396,7 @@ function purchaseForm() {
         const rate = need(v.rate, 'Enter the purchase rate.');
         done({
           batch_no: v.batch_no.trim(), expiry: v.expiry, qty, free, rate,
-          mrp: need(v.mrp, 'Enter the MRP.'), sale_rate: v.sale_rate === '' ? rate : need(v.sale_rate, 'Sale rate must be a number.'),
+          mrp: need(v.mrp, 'Enter the MRP.'), sale_rate: v.sale_rate === '' ? '' : need(v.sale_rate, 'Sale rate must be a number.'),
         });
       });
       setTimeout(() => f.batch_no.focus());
@@ -397,7 +404,7 @@ function purchaseForm() {
         h('div', { class: 'grid2' }, field('Batch no.', f.batch_no), field('Expiry', f.expiry)),
         h('div', { class: 'grid2 wide' },
           field('Quantity', f.qty), field('Free', f.free), field('Purchase rate (₹)', f.rate), field('MRP (₹)', f.mrp)),
-        field('Sale rate (₹)', f.sale_rate, 'Your selling price to customers. Leave blank to use the purchase rate.'),
+        field('Sale rate (₹)', f.sale_rate, 'Your selling price to customers. Leave blank to keep the batch’s current price (or the purchase rate for a new batch).'),
         h('small', null, `GST ${item.gst_rate}%`), alert, button,
       ];
     },
@@ -408,7 +415,7 @@ function purchaseForm() {
     },
     async submit(state, data) {
       const purchase = await api('POST', '/purchases', {
-        supplier_id: state.party.id, bill_no: data.bill_no, date: data.date,
+        supplier_id: state.party.id, bill_no: data.bill_no, date: data.date, client_ref: state.ref,
         lines: state.lines.map(({ item, ...l }) => ({ item_id: item.id, ...l })),
       });
       go(`purchases/${purchase.id}`);
@@ -616,7 +623,7 @@ async function orderView(id) {
 }
 
 function partyBlock(heading, p) {
-  return h('div', { class: 'panel' }, h('small', null, heading), h('strong', { style: 'display:block' }, p.name || '—'),
+  return h('div', { class: 'panel' }, h('small', null, heading), h('strong', { class: 'block' }, p.name || '—'),
     [p.address, p.state, p.phone && `Phone ${p.phone}`, p.gstin && `GSTIN ${p.gstin}`, p.dl_no && `DL ${p.dl_no}`]
       .filter(Boolean).map(line => h('div', null, h('small', null, line))));
 }
@@ -656,7 +663,9 @@ async function billView(kind, id) {
 
   return page(title, { back },
     h('p', { class: 'muted' }, showDate(doc.date), ret && doc.reason && ` · ${doc.reason}`,
-      ret && doc.kind === 'sale' && !doc.restock && ' · Not returned to stock'),
+      ret && doc.kind === 'sale' && !doc.restock && ' · Not returned to stock',
+      ret && doc.source && [' · Against ', h('a', { href: `#/${doc.source.path}/${doc.source.id}` },
+        `${doc.kind === 'sale' ? 'invoice' : 'purchase bill'} ${doc.source.number}`)]),
     doc.cancelled ? h('p', { class: 'alert' }, `This ${noun} was cancelled. It is kept for your records only.`) : null,
     h('div', { class: 'doc-head' },
       partyBlock(sale ? 'Sold by' : fromCustomer ? 'Returned by' : ret ? 'Returned by' : 'Supplier',
@@ -677,6 +686,7 @@ async function billView(kind, id) {
     h('div', { class: 'actions' },
       h('button', { class: 'btn', type: 'button', onclick: () => window.print() }, 'Print'),
       !ret && !doc.cancelled && link(sale ? 'Record receipt' : 'Record payment', `payments/new?party=${doc.party.id}`),
+      !ret && !doc.cancelled && link('Return items', `returns/new?${sale ? 'sale' : 'purchase'}=${doc.id}`),
       link('View ledger', `parties/${doc.party.id}`),
       !ret && !doc.cancelled && isAdmin() && h('button', { class: 'btn danger', type: 'button', onclick: askCancel }, `Cancel ${noun}`)),
     confirmSlot);
@@ -685,57 +695,54 @@ async function billView(kind, id) {
 async function returnsList() {
   const rows = await api('GET', '/returns');
   return page('Returns', { back: ['more', 'More'] },
-    h('div', { class: 'actions' }, link('Add sales return', 'returns/new?kind=sale', 'btn primary'), link('Add purchase return', 'returns/new?kind=purchase')),
+    h('p', { class: 'muted' }, 'To record a return, open the invoice or purchase bill the goods came on and choose Return items.'),
+    h('div', { class: 'actions' }, link('Find the invoice', 'sales'), link('Find the purchase bill', 'purchases')),
     list(rows, r => row(`returns/${r.id}`, r.party, `${r.kind === 'sale' ? 'Sales return' : 'Purchase return'} ${r.note_no} · ${showDate(r.date)}`, money(r.total)),
-      empty('No returns yet. Goods coming back from customers, or going back to suppliers, are recorded here.')));
+      empty('No returns yet.')));
 }
 
-function returnForm(query) {
-  const sale = query.get('kind') !== 'purchase';
-  return billForm({
-    title: sale ? 'Sales return' : 'Purchase return', back: ['returns', 'Returns'],
-    partyType: sale ? 'customer' : 'supplier', partyLabel: sale ? 'Returned by customer' : 'Returned to supplier',
-    extraFields: [
-      h('div', { class: 'grid2' },
-        field('Date', input('date', { type: 'date', value: todayIso(), required: true })),
-        field('Reason', input('reason', { placeholder: sale ? 'Wrong item, damaged…' : 'Expired, damaged…' }))),
-      sale && h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'restock', checked: true }),
-        h('span', null, 'Put the goods back into stock', h('small', { style: 'display:block' }, 'Untick for expired or damaged goods.'))),
-    ],
-    submitLabel: sale ? 'Save sales return' : 'Save purchase return',
-    async lineEditor(item, done) {
-      const batches = await api('GET', `/items/${item.id}/batches${sale ? '?all=1' : ''}`);
-      if (!batches.length) {
-        return [h('p', { class: 'alert' }, sale ? `${item.name} has never been purchased, so there is no batch to return.` : `${item.name} is out of stock.`)];
-      }
-      const rateOf = b => (sale ? b.sale_rate : b.purchase_rate);
-      const batch = h('select', null, batches.map(b => h('option', { value: b.id },
-        `${b.batch_no} · exp ${showExpiry(b.expiry)} · ${b.qty} in stock`)));
-      const f = { batch, qty: numberInput('', { step: 1, inputMode: 'numeric' }), rate: numberInput('', { value: rateOf(batches[0]) }) };
-      batch.addEventListener('change', () => { f.rate.value = rateOf(batches.find(b => b.id === Number(batch.value))); });
-      const { alert, button } = lineFields(f, 'Add line', v => {
-        const b = batches.find(x => x.id === Number(v.batch));
-        const qty = need(v.qty, 'Enter a whole-number quantity.', { integer: true, min: 1 });
-        if (!sale && qty > b.qty) throw new Error(`Only ${b.qty} in stock for batch ${b.batch_no}.`);
-        done({ batch: b, qty, rate: need(v.rate, 'Enter a rate.') });
-      });
-      setTimeout(() => f.qty.focus());
-      return [field('Batch', batch), h('div', { class: 'grid2' }, field('Quantity', f.qty), field('Rate (₹)', f.rate)),
-        h('small', null, `GST ${item.gst_rate}%`), alert, button];
-    },
-    lineSummary: l => `${l.batch.batch_no} · exp ${showExpiry(l.batch.expiry)} · ${l.qty} × ${money(l.rate)}`,
-    lineAmounts(l) {
-      const taxable = round2(l.qty * l.rate);
-      return { taxable, tax: round2(taxable * l.item.gst_rate / 100) };
-    },
-    async submit(state, data) {
-      const saved = await api('POST', '/returns', {
-        kind: sale ? 'sale' : 'purchase', party_id: state.party.id, date: data.date, reason: data.reason,
-        restock: data.restock === 'on', lines: state.lines.map(l => ({ batch_id: l.batch.id, qty: l.qty, rate: l.rate })),
-      });
-      go(`returns/${saved.id}`);
-    },
+// A return is entered against the bill the goods came on: pick how many of each line are coming back.
+async function returnForm(query) {
+  const sale = query.has('sale');
+  const kind = sale ? 'sales' : 'purchases';
+  const doc = await api('GET', `/${kind}/${query.get(sale ? 'sale' : 'purchase')}`);
+  const number = sale ? `invoice ${doc.invoice_no}` : `purchase bill ${doc.bill_no}`;
+  const ref = newRef();
+  const rows = doc.lines.map(l => {
+    const left = Math.max(0, sale ? l.qty - l.returned : Math.min(l.qty - l.returned, l.in_stock));
+    const qty = numberInput('', { step: 1, inputMode: 'numeric', max: left, value: '', placeholder: '0', disabled: left === 0 });
+    return { l, left, qty };
   });
+  const anyLeft = rows.some(r => r.left > 0);
+  return page(sale ? 'Sales return' : 'Purchase return', { back: [`${kind}/${doc.id}`, sale ? `Invoice ${doc.invoice_no}` : `Bill ${doc.bill_no}`] },
+    h('p', { class: 'muted' }, `${doc.party.name} · against ${number} of ${showDate(doc.date)}`),
+    doc.cancelled ? h('p', { class: 'alert' }, 'This bill was cancelled, so nothing can be returned against it.')
+      : !anyLeft ? empty(sale ? 'Everything on this invoice has already been returned.' : 'Nothing on this bill is left to send back.')
+        : form(sale ? 'Save sales return' : 'Save purchase return', async data => {
+          const lines = rows.filter(r => r.qty.value !== '' && Number(r.qty.value) !== 0).map(r => {
+            const n = Number(r.qty.value);
+            if (!Number.isInteger(n) || n < 1) throw new ApiError(`Enter a whole number for ${r.l.item}.`);
+            if (n > r.left) throw new ApiError(`Only ${r.left} of ${r.l.item} (batch ${r.l.batch_no}) can be returned.`);
+            return { line_id: r.l.id, qty: n };
+          });
+          if (!lines.length) throw new ApiError('Enter how many are being returned for at least one item.');
+          const saved = await api('POST', '/returns', {
+            kind: sale ? 'sale' : 'purchase', source_id: doc.id, date: data.date, reason: data.reason,
+            restock: data.restock === 'on', client_ref: ref, lines,
+          });
+          go(`returns/${saved.id}`);
+        },
+        h('div', { class: 'grid2' },
+          field('Return date', input('date', { type: 'date', value: todayIso(), min: doc.date, required: true })),
+          field('Reason', input('reason', { placeholder: sale ? 'Wrong item, damaged…' : 'Expired, damaged…' }))),
+        sale && h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'restock', checked: true }),
+          h('span', null, 'Put the goods back into stock', h('small', { class: 'block' }, 'Untick for expired or damaged goods.'))),
+        h('h2', null, 'How many are coming back?'),
+        h('ul', { class: 'list' }, rows.map(r => h('li', { class: 'row' },
+          h('div', null, h('strong', null, r.l.item),
+            h('small', null, `Batch ${r.l.batch_no} · exp ${showExpiry(r.l.expiry)} · billed ${r.l.qty}${r.l.returned ? ` · ${r.l.returned} already returned` : ''}`)),
+          h('div', { class: 'end return-qty' },
+            r.left > 0 ? field(`Return (up to ${r.left})`, r.qty) : h('small', null, sale ? 'All returned' : r.l.qty - r.l.returned > 0 ? 'None in stock' : 'All returned')))))));
 }
 
 function searchList(title, opts, load, render, emptyNode) {
@@ -774,9 +781,26 @@ async function itemView(id) {
       item.reorder_level > 0 && `Reorder at ${item.reorder_level}`,
       item.scheme_qty > 0 && item.scheme_free > 0 && `Scheme ${item.scheme_qty} + ${item.scheme_free} free`].filter(Boolean).join(' · ')),
     h('h2', null, 'Batches in stock'),
-    list(batches, b => row(null, `Batch ${b.batch_no}`, `MRP ${money(b.mrp)} · Sale ${money(b.sale_rate)} · Cost ${money(b.purchase_rate)}`,
+    list(batches, b => row(isAdmin() ? `batches/${b.id}/edit?item=${id}` : null, `Batch ${b.batch_no}`, `MRP ${money(b.mrp)} · Sale ${money(b.sale_rate)} · Cost ${money(b.purchase_rate)}`,
       `${b.qty}`, expiryTag(b.expiry)),
     empty('This item is out of stock.', link('Add purchase', 'purchases/new', 'btn primary'))));
+}
+
+async function batchForm(batchId, query) {
+  const itemId = query.get('item');
+  const [item, batches] = await Promise.all([api('GET', `/items/${itemId}`), api('GET', `/items/${itemId}/batches?all=1`)]);
+  const batch = batches.find(b => b.id === Number(batchId));
+  if (!batch) throw new ApiError('That batch no longer exists.');
+  return page(`Batch ${batch.batch_no}`, { back: [`items/${itemId}`, item.name] },
+    h('p', { class: 'muted' }, `${batch.qty} in stock. Correct the selling price, MRP or expiry here. Bills already saved are not changed.`),
+    form('Save batch', async data => {
+      await api('PUT', `/batches/${batch.id}`, data);
+      go(`items/${itemId}`);
+    },
+    h('div', { class: 'grid2' },
+      field('Sale rate (₹)', numberInput('sale_rate', { value: batch.sale_rate })),
+      field('MRP (₹)', numberInput('mrp', { value: batch.mrp }))),
+    field('Expiry', input('expiry', { type: 'month', value: batch.expiry }))));
 }
 
 async function itemForm(id) {
@@ -818,6 +842,28 @@ async function outstanding(type) {
       empty('Nothing outstanding.')));
 }
 
+// Ledger cell for a receipt or payment, with an in-place "are you sure" before deleting.
+function paymentCell(entry, customer) {
+  const noun = customer ? 'receipt' : 'payment';
+  const cell = h('span');
+  const idle = () => cell.replaceChildren(entry.detail, ' ',
+    h('button', { class: 'btn quiet danger small', type: 'button', onclick: ask }, 'Delete'));
+  const ask = () => {
+    const alert = h('span', { class: 'alert block', role: 'alert', hidden: true });
+    cell.replaceChildren(h('span', { class: 'block' }, `Delete this ${noun} of ${money(entry.credit)}? The balance goes back up. This can’t be undone.`), alert,
+      h('button', {
+        class: 'btn danger small', type: 'button',
+        onclick: async () => {
+          try { await api('DELETE', `/payments/${entry.payment_id}`); render(); } catch (err) { alert.textContent = err.message; alert.hidden = false; }
+        },
+      }, `Delete ${noun}`), ' ',
+      h('button', { class: 'btn small', type: 'button', onclick: idle }, `Keep ${noun}`));
+    cell.querySelector('button').focus();
+  };
+  idle();
+  return cell;
+}
+
 async function partyView(id) {
   const { party, opening, entries, balance } = await api('GET', `/parties/${id}/ledger`);
   const customer = party.type === 'customer';
@@ -829,8 +875,7 @@ async function partyView(id) {
       h('span', null, 'Credit limit'), h('b', null, money(party.credit_limit)))),
     h('div', { class: 'actions' },
       link(customer ? 'Record receipt' : 'Record payment', `payments/new?party=${id}`, 'btn primary'),
-      customer ? link('New sale', 'sales/new') : link('Add purchase', 'purchases/new'),
-      link(customer ? 'Add sales return' : 'Add purchase return', `returns/new?kind=${customer ? 'sale' : 'purchase'}`)),
+      customer ? link('New sale', 'sales/new') : link('Add purchase', 'purchases/new')),
     h('h2', null, 'Ledger'),
     h('div', { class: 'scroll' }, h('table', null,
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Date'), h('th', { scope: 'col' }, 'Details'),
@@ -839,7 +884,7 @@ async function partyView(id) {
       h('tbody', null,
         h('tr', null, cell(''), cell('Opening balance'), cell(''), cell(''), cell(money(opening), true)),
         entries.map(e => h('tr', null, cell(h('span', { class: 'num' }, showDate(e.date))),
-          cell(e.link ? h('a', { href: `#/${e.link}` }, e.detail) : e.detail),
+          cell(e.link ? h('a', { href: `#/${e.link}` }, e.detail) : e.payment_id && isAdmin() ? paymentCell(e, customer) : e.detail),
           cell(e.debit ? money(e.debit) : '', true), cell(e.credit ? money(e.credit) : '', true), cell(money(e.balance), true)))))));
 }
 
@@ -858,9 +903,9 @@ async function partyForm(id, query) {
     h('div', { class: 'grid2' },
       field('GSTIN', input('gstin', { value: party.gstin ?? '', autocapitalize: 'characters' })),
       field('Drug licence no.', input('dl_no', { value: party.dl_no ?? '' }))),
-    field('Opening balance (₹)', numberInput('opening_balance', { value: party.opening_balance ?? 0, min: null }),
+    isAdmin() && field('Opening balance (₹)', numberInput('opening_balance', { value: party.opening_balance ?? 0, min: null }),
       type === 'customer' ? 'What they already owed you before you started using this app.' : 'What you already owed them before you started using this app.'),
-    type === 'customer' && field('Credit limit (₹)', numberInput('credit_limit', { value: party.credit_limit ?? 0 }),
+    isAdmin() && type === 'customer' && field('Credit limit (₹)', numberInput('credit_limit', { value: party.credit_limit ?? 0 }),
       'You are warned on the sale screen when their balance reaches this. 0 for no limit.')));
 }
 
@@ -868,6 +913,7 @@ async function paymentForm(query) {
   let party = query.get('party') ? await api('GET', `/parties/${query.get('party')}`) : null;
   const type = party?.type ?? (query.get('type') === 'supplier' ? 'supplier' : 'customer');
   const receipt = type === 'customer';
+  const ref = newRef();
   const slot = h('div');
   const draw = () => slot.replaceChildren(party
     ? chosen(receipt ? 'Received from' : 'Paid to', party.name, () => { party = null; draw(); })
@@ -879,7 +925,7 @@ async function paymentForm(query) {
   return page(receipt ? 'Record receipt' : 'Record payment', { back: party ? [`parties/${party.id}`, party.name] : ['more', 'More'] },
     form(receipt ? 'Save receipt' : 'Save payment', async data => {
       if (!party) throw new ApiError(`Choose a ${type} first.`);
-      await api('POST', '/payments', { ...data, party_id: party.id });
+      await api('POST', '/payments', { ...data, party_id: party.id, client_ref: ref });
       go(`parties/${party.id}`);
     },
     slot,
@@ -1191,7 +1237,7 @@ async function userForm(id) {
     field(user ? 'New password' : 'Password', input('password', { type: 'password', autocomplete: 'new-password' }),
       user ? 'Leave blank to keep their current password. Changing it signs them out.' : 'At least 8 characters.'),
     user && h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'active', checked: Boolean(user.active) }),
-      h('span', null, 'Can sign in', h('small', { style: 'display:block' }, 'Untick to deactivate this user without deleting their history.')))));
+      h('span', null, 'Can sign in', h('small', { class: 'block' }, 'Untick to deactivate this user without deleting their history.')))));
 }
 
 function passwordForm() {
@@ -1245,11 +1291,11 @@ const routes = [
   [/^purchases\/(\d+)$/, id => billView('purchases', id), 'purchases'],
   [/^orders$/, ordersList, 'more'], [/^orders\/new$/, orderForm, 'more'], [/^orders\/(\d+)$/, orderView, 'more'],
   [/^stock$/, stock, 'stock'], [/^items\/new$/, () => itemForm(), 'stock'],
-  [/^items\/(\d+)$/, itemView, 'stock'], [/^items\/(\d+)\/edit$/, itemForm, 'stock'],
+  [/^items\/(\d+)$/, itemView, 'stock'], [/^batches\/(\d+)\/edit$/, batchForm, 'stock'], [/^items\/(\d+)\/edit$/, itemForm, 'stock'],
   [/^more$/, more, 'more'], [/^parties\/(customer|supplier)$/, parties, 'more'],
   [/^parties\/new$/, q => partyForm(null, q), 'more'], [/^parties\/(\d+)$/, partyView, 'more'],
   [/^parties\/(\d+)\/edit$/, partyForm, 'more'], [/^payments\/new$/, paymentForm, 'more'],
-  [/^returns$/, returnsList, 'more'], [/^returns\/new$/, returnForm, 'more'], [/^returns\/(\d+)$/, id => billView('returns', id), 'more'],
+  [/^returns$/, returnsList, 'more'], [/^returns\/new$/, q => returnForm(q), 'more'], [/^returns\/(\d+)$/, id => billView('returns', id), 'more'],
   [/^reports$/, reports, 'more'], [/^low-stock$/, lowStock, 'home'], [/^password$/, passwordForm, 'more'],
   [/^users$/, users, 'more'], [/^users\/new$/, () => userForm(), 'more'], [/^users\/(\d+)\/edit$/, userForm, 'more'],
   [/^outstanding\/(customer|supplier)$/, outstanding, 'home'], [/^expiry$/, expiry, 'home'], [/^settings$/, settings, 'more'],

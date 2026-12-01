@@ -189,18 +189,18 @@ export function createApp(store, { setupCode = null, allowedHosts = [], trustPro
     ['GET', '/api/items/:id/batches', c => store.listBatches(c.params.id, c.query.get('all') === '1')],
 
     ['GET', '/api/parties', c => store.listParties(c.query.get('type'), c.query.get('q') ?? '')],
-    ['POST', '/api/parties', async c => store.saveParty(await c.body())],
+    ['POST', '/api/parties', async c => store.saveParty(await c.body(), null, { admin: c.user.role === 'admin' })],
     ['GET', '/api/parties/:id', c => store.getParty(c.params.id)],
-    ['PUT', '/api/parties/:id', async c => store.saveParty(await c.body(), Number(c.params.id))],
+    ['PUT', '/api/parties/:id', async c => store.saveParty(await c.body(), Number(c.params.id), { admin: c.user.role === 'admin' })],
     ['GET', '/api/parties/:id/ledger', c => store.ledger(c.params.id)],
 
     ['GET', '/api/purchases', () => store.listPurchases()],
-    ['POST', '/api/purchases', async c => store.createPurchase(await c.body())],
+    ['POST', '/api/purchases', async c => store.createPurchase(await c.body(), { userId: c.user.id })],
     ['GET', '/api/purchases/:id', c => found(store.getPurchase(c.params.id))],
     ['POST', '/api/purchases/:id/cancel', c => store.cancelPurchase(c.params.id), 'admin'],
 
     ['GET', '/api/sales', () => store.listSales()],
-    ['POST', '/api/sales', async c => store.createSale(await c.body())],
+    ['POST', '/api/sales', async c => store.createSale(await c.body(), new Date(), { userId: c.user.id })],
     ['GET', '/api/sales/:id', c => found(store.getSale(c.params.id))],
     ['POST', '/api/sales/:id/cancel', c => store.cancelSale(c.params.id), 'admin'],
 
@@ -211,10 +211,12 @@ export function createApp(store, { setupCode = null, allowedHosts = [], trustPro
     ['POST', '/api/orders/:id/cancel', c => store.cancelOrder(c.params.id)],
 
     ['GET', '/api/returns', () => store.listReturns()],
-    ['POST', '/api/returns', async c => store.createReturn(await c.body())],
+    ['POST', '/api/returns', async c => store.createReturn(await c.body(), { userId: c.user.id })],
     ['GET', '/api/returns/:id', c => found(store.getReturn(c.params.id))],
 
-    ['POST', '/api/payments', async c => store.createPayment(await c.body())],
+    ['POST', '/api/payments', async c => store.createPayment(await c.body(), { userId: c.user.id })],
+    ['DELETE', '/api/payments/:id', c => store.deletePayment(c.params.id), 'admin'],
+    ['PUT', '/api/batches/:id', async c => store.updateBatch(c.params.id, await c.body()), 'admin'],
 
     // ── accounting ──
     ['GET', '/api/expenses', () => store.listExpenses()],

@@ -122,15 +122,15 @@ test('cash book refuses an unknown account or a bad period', () => {
 });
 
 test('day book lists one day’s bills, returns, money and expenses with links, without cancelled bills', () => {
-  const { store, supplier, customer, item, batch } = seeded();
+  const { store, supplier, customer, item, batch, purchase } = seeded();
   const day = '2026-12-01';
   const sale = store.createSale({ customer_id: customer.id, date: day, lines: [{ batch_id: batch.id, qty: 10 }] }, NOW);
   store.cancelSale(store.createSale({ customer_id: customer.id, date: day, lines: [{ batch_id: batch.id, qty: 5 }] }, NOW).id);
   const line = { item_id: item.id, expiry: '2027-09', qty: 10, rate: 10, mrp: 20 };
   const bought = store.createPurchase({ supplier_id: supplier.id, bill_no: 'A-2', date: day, lines: [{ ...line, batch_no: 'B9' }] });
   store.cancelPurchase(store.createPurchase({ supplier_id: supplier.id, bill_no: 'A-3', date: day, lines: [{ ...line, batch_no: 'B10' }] }).id);
-  const credit = store.createReturn({ kind: 'sale', party_id: customer.id, date: day, reason: 'Damaged', lines: [{ batch_id: batch.id, qty: 2 }] });
-  const debit = store.createReturn({ kind: 'purchase', party_id: supplier.id, date: day, lines: [{ batch_id: batch.id, qty: 3 }] });
+  const credit = store.createReturn({ kind: 'sale', source_id: sale.id, date: day, reason: 'Damaged', lines: [{ line_id: sale.lines[0].id, qty: 2 }] });
+  const debit = store.createReturn({ kind: 'purchase', source_id: purchase.id, date: day, lines: [{ line_id: purchase.lines[0].id, qty: 3 }] });
   store.createPayment({ party_id: customer.id, date: day, amount: 100, mode: 'cash', note: 'counter' });
   store.createPayment({ party_id: supplier.id, date: day, amount: 500, mode: 'cheque' });
   store.createExpense({ date: day, category: 'Rent', amount: 5000, mode: 'bank', note: 'Dec' });
@@ -167,11 +167,11 @@ test('day book lists one day’s bills, returns, money and expenses with links, 
 test('profit and loss: net sales, cost of goods, gross profit, expenses by category, net profit', () => {
   const { store, customer, batch } = seeded();
   // Sold 10 + 1 free at ₹15: taxable 150, cost 11 × 10 = 110.
-  store.createSale({ customer_id: customer.id, date: '2026-12-01', lines: [{ batch_id: batch.id, qty: 10, free: 1 }] }, NOW);
+  const sold = store.createSale({ customer_id: customer.id, date: '2026-12-01', lines: [{ batch_id: batch.id, qty: 10, free: 1 }] }, NOW);
   store.cancelSale(store.createSale({ customer_id: customer.id, date: '2026-12-01', lines: [{ batch_id: batch.id, qty: 50 }] }, NOW).id);
   // 2 come back to the shelf (taxable 30, cost 20 recovered); 1 is written off (taxable 15, cost stays spent).
-  store.createReturn({ kind: 'sale', party_id: customer.id, date: '2026-12-02', lines: [{ batch_id: batch.id, qty: 2 }] });
-  store.createReturn({ kind: 'sale', party_id: customer.id, date: '2026-12-03', restock: false, lines: [{ batch_id: batch.id, qty: 1 }] });
+  store.createReturn({ kind: 'sale', source_id: sold.id, date: '2026-12-02', lines: [{ line_id: sold.lines[0].id, qty: 2 }] });
+  store.createReturn({ kind: 'sale', source_id: sold.id, date: '2026-12-03', restock: false, lines: [{ line_id: sold.lines[0].id, qty: 1 }] });
   store.createExpense({ date: '2026-12-07', category: 'Transport', amount: 2.5, mode: 'upi' });
   store.createExpense({ date: '2026-12-01', category: 'Rent', amount: 20, mode: 'bank' });
   store.createExpense({ date: '2026-12-31', category: 'Rent', amount: 5 });
