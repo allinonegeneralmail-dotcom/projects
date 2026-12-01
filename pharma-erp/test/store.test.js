@@ -93,7 +93,7 @@ test('expiry report and dashboard', () => {
   store.createSale({ customer_id: local.id, date: '2026-12-01', lines: [{ batch_id: b2.id, qty: 10 }] }, NOW);
   assert.deepEqual(store.dashboard(NOW), {
     salesToday: 168, salesMonth: 168, receivable: 268, payable: 1736,
-    stockValue: 1550, expired: 1, expiringSoon: 1,
+    stockValue: 1550, expired: 1, expiringSoon: 1, lowStock: 0,
   });
 });
 
@@ -102,4 +102,82 @@ test('duplicate names are rejected with a readable message', () => {
   assert.throws(() => store.saveItem({ name: 'paracetamol 500' }), /already exists/);
   assert.throws(() => store.saveParty({ type: 'customer', name: 'City Medicals' }), /already exists/);
   assert.throws(() => store.saveItem({ name: '' }), /required/);
+});
+
+test('cancelling a sale restores stock and removes it from balances; only once', () => {
+  const { store, local, item } = seeded();
+  const b2 = store.listBatches(item.id).find(b => b.batch_no === 'B2');
+  const sale = store.createSale({ customer_id: local.id, date: '2026-12-01', lines: [{ batch_id: b2.id, qty: 10, free: 1 }] }, NOW);
+  assert.equal(store.cancelSale(sale.id).cancelled, 1);
+  assert.equal(store.listBatches(item.id).find(b => b.batch_no === 'B2').qty, 110);
+  assert.equal(store.ledger(local.id).balance, 100);
+  assert.equal(store.dashboard(NOW).salesToday, 0);
+  assert.equal(store.listSales()[0].cancelled, 1);
+  assert.throws(() => store.cancelSale(sale.id), /already cancelled/);
+});
+
+test('cancelling a purchase is refused once its stock has moved', () => {
+  const { store, supplier, local, item, purchase } = seeded();
+  const b1 = store.listBatches(item.id).find(b => b.batch_no === 'B1');
+  const sale = store.createSale({ customer_id: local.id, date: '2026-12-01', lines: [{ batch_id: b1.id, qty: 1 }] }, NOW);
+  assert.throws(() => store.cancelPurchase(purchase.id), /already been sold/);
+  assert.equal(store.listBatches(item.id).find(b => b.batch_no === 'B2').qty, 110, 'nothing changed');
+  store.cancelSale(sale.id);
+  store.cancelPurchase(purchase.id);
+  assert.deepEqual(store.listBatches(item.id), []);
+  assert.deepEqual(store.outstanding('supplier'), []);
+  assert.equal(supplier.id > 0, true);
+});
+
+test('sales return credits the customer and restocks unless written off', () => {
+  const { store, local, item } = seeded();
+  const b2 = store.listBatches(item.id).find(b => b.batch_no === 'B2');
+  store.createSale({ customer_id: local.id, date: '2026-12-01', lines: [{ batch_id: b2.id, qty: 10 }] }, NOW);
+  const note = store.createReturn({ kind: 'sale', party_id: local.id, date: '2026-12-02', reason: 'Wrong item', lines: [{ batch_id: b2.id, qty: 4 }] });
+  assert.deepEqual([note.note_no, note.taxable, note.tax, note.total], ['CN-00001', 60, 7.2, 67.2]);
+  assert.equal(store.listBatches(item.id).find(b => b.batch_no === 'B2').qty, 104);
+  assert.equal(store.ledger(local.id).balance, 200.8);
+  store.createReturn({ kind: 'sale', party_id: local.id, date: '2026-12-02', restock: false, lines: [{ batch_id: b2.id, qty: 1 }] });
+  assert.equal(store.listBatches(item.id).find(b => b.batch_no === 'B2').qty, 104, 'written-off goods do not come back');
+  assert.throws(() => store.createReturn({ kind: 'sale', party_id: local.id, date: '2026-12-02', lines: [{ batch_id: b2.id, qty: 0 }] }), ValidationError);
+});
+
+test('purchase return sends stock back, even expired, and reduces what is owed', () => {
+  const { store, supplier, local, item } = seeded();
+  const old = store.listBatches(item.id).find(b => b.batch_no === 'OLD');
+  assert.throws(() => store.createReturn({ kind: 'purchase', party_id: supplier.id, date: '2026-12-02', lines: [{ batch_id: old.id, qty: 6 }] }), /Only 5/);
+  assert.throws(() => store.createReturn({ kind: 'purchase', party_id: local.id, date: '2026-12-02', lines: [{ batch_id: old.id, qty: 1 }] }), /Choose a supplier/);
+  const note = store.createReturn({ kind: 'purchase', party_id: supplier.id, date: '2026-12-02', reason: 'Expired', lines: [{ batch_id: old.id, qty: 5 }] });
+  assert.deepEqual([note.note_no, note.total], ['DN-00001', 56]);
+  assert.equal(store.listBatches(item.id).some(b => b.batch_no === 'OLD'), false);
+  assert.equal(store.listBatches(item.id, true).some(b => b.batch_no === 'OLD'), true);
+  assert.equal(store.outstanding('supplier')[0].balance, 1680);
+});
+
+test('period summary nets returns, skips cancelled bills, and estimates profit', () => {
+  const { store, local, item } = seeded();
+  const b2 = store.listBatches(item.id).find(b => b.batch_no === 'B2');
+  store.createSale({ customer_id: local.id, date: '2026-12-01', lines: [{ batch_id: b2.id, qty: 10, free: 1 }] }, NOW);
+  const dead = store.createSale({ customer_id: local.id, date: '2026-12-01', lines: [{ batch_id: b2.id, qty: 50 }] }, NOW);
+  store.cancelSale(dead.id);
+  store.createReturn({ kind: 'sale', party_id: local.id, date: '2026-12-02', lines: [{ batch_id: b2.id, qty: 2 }] });
+  const s = store.summary('2026-12-01', '2026-12-31');
+  assert.deepEqual(s.sales, { count: 1, taxable: 150, tax: 18, total: 168 });
+  assert.deepEqual(s.salesReturns, { count: 1, taxable: 30, tax: 3.6, total: 33.6 });
+  assert.deepEqual(s.gstByRate, [{ rate: 12, salesTaxable: 120, salesTax: 14.4, purchaseTaxable: 0, purchaseTax: 0 }]);
+  assert.equal(s.grossProfit, 30); // (150 − 11×10) − (30 − 2×10)
+  assert.deepEqual(s.hsn.map(h => [h.qty, h.taxable]), [[11, 150]]);
+  assert.equal(store.summary('2026-11-01', '2026-11-30').purchases.total, 1736);
+  assert.equal(store.register('sales', '2026-12-01', '2026-12-31').length, 1);
+  assert.throws(() => store.summary('2026-12-31', '2026-12-01'), /on or before/);
+});
+
+test('low stock lists items at or under their reorder level', () => {
+  const { store, item } = seeded();
+  assert.deepEqual(store.lowStock(), []);
+  store.saveItem({ name: 'Paracetamol 500', reorder_level: 200, scheme_qty: 10, scheme_free: 1 }, item.id);
+  store.saveItem({ name: 'Never stocked', reorder_level: 5 });
+  assert.deepEqual(store.lowStock().map(i => [i.name, i.stock]), [['Never stocked', 0], ['Paracetamol 500', 165]]);
+  assert.equal(store.getItem(item.id).scheme_free, 1);
+  assert.equal(store.dashboard(NOW).lowStock, 2);
 });

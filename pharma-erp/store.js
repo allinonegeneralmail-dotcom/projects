@@ -10,13 +10,17 @@ CREATE TABLE IF NOT EXISTS company (
   name TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '',
   gstin TEXT NOT NULL DEFAULT '', dl_no TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS auth (
-  id INTEGER PRIMARY KEY CHECK (id = 1), hash TEXT NOT NULL, salt TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL DEFAULT '',
+  role TEXT NOT NULL CHECK (role IN ('admin','staff')), hash TEXT NOT NULL, salt TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS items (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
   manufacturer TEXT NOT NULL DEFAULT '', pack TEXT NOT NULL DEFAULT '',
-  hsn TEXT NOT NULL DEFAULT '', gst_rate REAL NOT NULL DEFAULT 12
+  hsn TEXT NOT NULL DEFAULT '', gst_rate REAL NOT NULL DEFAULT 12,
+  reorder_level INTEGER NOT NULL DEFAULT 0,
+  scheme_qty INTEGER NOT NULL DEFAULT 0, scheme_free INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS batches (
   id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES items(id),
@@ -29,13 +33,14 @@ CREATE TABLE IF NOT EXISTS parties (
   id INTEGER PRIMARY KEY, type TEXT NOT NULL CHECK (type IN ('customer','supplier')),
   name TEXT NOT NULL COLLATE NOCASE, phone TEXT NOT NULL DEFAULT '', address TEXT NOT NULL DEFAULT '',
   state TEXT NOT NULL DEFAULT '', gstin TEXT NOT NULL DEFAULT '', dl_no TEXT NOT NULL DEFAULT '',
-  opening_balance REAL NOT NULL DEFAULT 0,
+  opening_balance REAL NOT NULL DEFAULT 0, credit_limit REAL NOT NULL DEFAULT 0,
   UNIQUE (type, name)
 );
 CREATE TABLE IF NOT EXISTS purchases (
   id INTEGER PRIMARY KEY, supplier_id INTEGER NOT NULL REFERENCES parties(id),
   bill_no TEXT NOT NULL, date TEXT NOT NULL,
-  taxable REAL NOT NULL, tax REAL NOT NULL, total REAL NOT NULL
+  taxable REAL NOT NULL, tax REAL NOT NULL, total REAL NOT NULL,
+  cancelled INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS purchase_lines (
   id INTEGER PRIMARY KEY, purchase_id INTEGER NOT NULL REFERENCES purchases(id),
@@ -47,7 +52,8 @@ CREATE TABLE IF NOT EXISTS sales (
   id INTEGER PRIMARY KEY, invoice_no TEXT NOT NULL UNIQUE,
   customer_id INTEGER NOT NULL REFERENCES parties(id), date TEXT NOT NULL,
   interstate INTEGER NOT NULL DEFAULT 0,
-  taxable REAL NOT NULL, tax REAL NOT NULL, total REAL NOT NULL
+  taxable REAL NOT NULL, tax REAL NOT NULL, total REAL NOT NULL,
+  cancelled INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sale_lines (
   id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id),
@@ -60,6 +66,18 @@ CREATE TABLE IF NOT EXISTS payments (
   date TEXT NOT NULL, amount REAL NOT NULL CHECK (amount > 0),
   mode TEXT NOT NULL DEFAULT 'cash', note TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS returns (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('sale','purchase')),
+  note_no TEXT NOT NULL UNIQUE, party_id INTEGER NOT NULL REFERENCES parties(id),
+  date TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', restock INTEGER NOT NULL DEFAULT 1,
+  taxable REAL NOT NULL, tax REAL NOT NULL, total REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS return_lines (
+  id INTEGER PRIMARY KEY, return_id INTEGER NOT NULL REFERENCES returns(id),
+  item_id INTEGER NOT NULL REFERENCES items(id), batch_id INTEGER NOT NULL REFERENCES batches(id),
+  qty INTEGER NOT NULL, rate REAL NOT NULL, gst_rate REAL NOT NULL, taxable REAL NOT NULL, tax REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS returns_party ON returns(party_id);
 CREATE INDEX IF NOT EXISTS batches_item ON batches(item_id);
 CREATE INDEX IF NOT EXISTS sales_customer ON sales(customer_id);
 CREATE INDEX IF NOT EXISTS purchases_supplier ON purchases(supplier_id);
@@ -99,6 +117,13 @@ function expiryMonth(value) {
   return s;
 }
 
+function range(from, to) {
+  const a = isoDate(from, 'From date');
+  const b = isoDate(to, 'To date');
+  if (a > b) throw new ValidationError('From date must be on or before the to date.');
+  return [a, b];
+}
+
 function lines(value) {
   if (!Array.isArray(value) || value.length === 0) throw new ValidationError('Add at least one line.');
   if (value.length > 200) throw new ValidationError('A bill can have at most 200 lines.');
@@ -115,6 +140,25 @@ export function openStore(path = ':memory:') {
   if (path !== ':memory:') db.exec('PRAGMA journal_mode = WAL;');
   db.exec(SCHEMA);
   db.exec('INSERT OR IGNORE INTO company (id) VALUES (1)');
+
+  // Databases created by the first version lack these columns and the users table.
+  const addColumn = (table, column, definition) => {
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  };
+  addColumn('items', 'reorder_level', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn('items', 'scheme_qty', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn('items', 'scheme_free', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn('parties', 'credit_limit', 'REAL NOT NULL DEFAULT 0');
+  addColumn('sales', 'cancelled', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn('purchases', 'cancelled', 'INTEGER NOT NULL DEFAULT 0');
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth'").get()) {
+    db.exec(`INSERT INTO users (username, name, role, hash, salt)
+             SELECT 'admin', 'Owner', 'admin', hash, salt FROM auth
+             WHERE NOT EXISTS (SELECT 1 FROM users);
+             DROP TABLE auth;`);
+  }
 
   const all = (sql, ...params) => db.prepare(sql).all(...params);
   const get = (sql, ...params) => db.prepare(sql).get(...params);
@@ -157,16 +201,50 @@ export function openStore(path = ':memory:') {
 
   const BALANCE = `
     p.opening_balance
-    + COALESCE((SELECT SUM(total) FROM sales WHERE customer_id = p.id), 0)
-    + COALESCE((SELECT SUM(total) FROM purchases WHERE supplier_id = p.id), 0)
+    + COALESCE((SELECT SUM(total) FROM sales WHERE customer_id = p.id AND cancelled = 0), 0)
+    + COALESCE((SELECT SUM(total) FROM purchases WHERE supplier_id = p.id AND cancelled = 0), 0)
+    - COALESCE((SELECT SUM(total) FROM returns WHERE party_id = p.id), 0)
     - COALESCE((SELECT SUM(amount) FROM payments WHERE party_id = p.id), 0)`;
 
   return {
     close: () => db.close(),
 
     // ── auth + company ──
-    getAuth: () => get('SELECT hash, salt FROM auth WHERE id = 1') ?? null,
-    setAuth: (hash, salt) => run('INSERT OR REPLACE INTO auth (id, hash, salt) VALUES (1, ?, ?)', hash, salt),
+    // Persist a consistent copy of the database to `file` (used for backups).
+    backupTo: file => db.exec(`VACUUM INTO '${String(file).replaceAll("'", "''")}'`),
+
+    // ── users ── (password hashing is the HTTP layer's job)
+    hasUsers: () => Boolean(get('SELECT 1 AS x FROM users LIMIT 1')),
+    listUsers: () => all('SELECT id, username, name, role, active FROM users ORDER BY username'),
+    getUser: id => get('SELECT id, username, name, role, active FROM users WHERE id = ?', id) ?? null,
+    getCredentials: username => get('SELECT id, hash, salt, active FROM users WHERE username = ?', String(username ?? '')) ?? null,
+    getCredentialsById: id => get('SELECT id, hash, salt, active FROM users WHERE id = ?', id) ?? null,
+    createUser(input, hash, salt) {
+      const username = text(input.username, 'Username', { required: true, max: 40 });
+      if (!/^[a-z0-9._-]{3,40}$/i.test(username)) {
+        throw new ValidationError('Username must be 3–40 letters, numbers, dots, dashes or underscores.');
+      }
+      const role = input.role === 'admin' ? 'admin' : 'staff';
+      return unique(() => {
+        const { lastInsertRowid } = run('INSERT INTO users (username, name, role, hash, salt) VALUES (?, ?, ?, ?, ?)',
+          username, text(input.name, 'Name', { required: true, max: 80 }), role, hash, salt);
+        return this.getUser(Number(lastInsertRowid));
+      }, 'That username is taken.');
+    },
+    updateUser(id, input, hash, salt) {
+      const user = this.getUser(id);
+      if (!user) throw new ValidationError('User not found.');
+      const role = input.role === undefined ? user.role : input.role === 'admin' ? 'admin' : 'staff';
+      const active = input.active === undefined ? user.active : input.active ? 1 : 0;
+      const losesAdmin = user.role === 'admin' && user.active && (role !== 'admin' || !active);
+      if (losesAdmin && get("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1").n <= 1) {
+        throw new ValidationError('There must be at least one active admin.');
+      }
+      run('UPDATE users SET name = ?, role = ?, active = ? WHERE id = ?',
+        text(input.name ?? user.name, 'Name', { required: true, max: 80 }), role, active, id);
+      if (hash) run('UPDATE users SET hash = ?, salt = ? WHERE id = ?', hash, salt, id);
+      return this.getUser(id);
+    },
 
     getCompany: () => get('SELECT name, address, state, gstin, dl_no, phone FROM company WHERE id = 1'),
     saveCompany(input) {
@@ -190,21 +268,24 @@ export function openStore(path = ':memory:') {
         text(input.name, 'Item name', { required: true }), text(input.manufacturer, 'Manufacturer'),
         text(input.pack, 'Pack', { max: 40 }), text(input.hsn, 'HSN code', { max: 12 }),
         number(input.gst_rate, 'GST %', { max: 28, fallback: 12 }),
+        number(input.reorder_level, 'Reorder level', { max: 1e6, integer: true, fallback: 0 }),
+        number(input.scheme_qty, 'Scheme quantity', { max: 1e6, integer: true, fallback: 0 }),
+        number(input.scheme_free, 'Scheme free quantity', { max: 1e6, integer: true, fallback: 0 }),
       ];
       return unique(() => {
         if (id) {
           item(id);
-          run('UPDATE items SET name = ?, manufacturer = ?, pack = ?, hsn = ?, gst_rate = ? WHERE id = ?', ...values, id);
+          run('UPDATE items SET name = ?, manufacturer = ?, pack = ?, hsn = ?, gst_rate = ?, reorder_level = ?, scheme_qty = ?, scheme_free = ? WHERE id = ?', ...values, id);
           return item(id);
         }
-        const { lastInsertRowid } = run('INSERT INTO items (name, manufacturer, pack, hsn, gst_rate) VALUES (?, ?, ?, ?, ?)', ...values);
+        const { lastInsertRowid } = run('INSERT INTO items (name, manufacturer, pack, hsn, gst_rate, reorder_level, scheme_qty, scheme_free) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', ...values);
         return item(Number(lastInsertRowid));
       }, 'An item with this name already exists.');
     },
     getItem: id => item(id),
-    // In-stock batches, earliest expiry first (FEFO).
-    listBatches(itemId) {
-      return all('SELECT * FROM batches WHERE item_id = ? AND qty > 0 ORDER BY expiry, id', item(itemId).id);
+    // Earliest expiry first (FEFO). Only in-stock batches unless `includeEmpty`.
+    listBatches(itemId, includeEmpty = false) {
+      return all(`SELECT * FROM batches WHERE item_id = ? ${includeEmpty ? '' : 'AND qty > 0'} ORDER BY expiry, id`, item(itemId).id);
     },
 
     // ── parties ──
@@ -222,14 +303,15 @@ export function openStore(path = ':memory:') {
         text(input.address, 'Address', { max: 400 }), text(input.state, 'State', { max: 60 }),
         text(input.gstin, 'GSTIN', { max: 20 }).toUpperCase(), text(input.dl_no, 'Drug licence no.', { max: 80 }),
         number(input.opening_balance, 'Opening balance', { min: -1e9, fallback: 0 }),
+        number(input.credit_limit, 'Credit limit', { fallback: 0 }),
       ];
       return unique(() => {
         if (id) {
-          run('UPDATE parties SET name = ?, phone = ?, address = ?, state = ?, gstin = ?, dl_no = ?, opening_balance = ? WHERE id = ?', ...values, id);
+          run('UPDATE parties SET name = ?, phone = ?, address = ?, state = ?, gstin = ?, dl_no = ?, opening_balance = ?, credit_limit = ? WHERE id = ?', ...values, id);
           return party(id);
         }
         const { lastInsertRowid } = run(
-          'INSERT INTO parties (type, name, phone, address, state, gstin, dl_no, opening_balance) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', type, ...values);
+          'INSERT INTO parties (type, name, phone, address, state, gstin, dl_no, opening_balance, credit_limit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', type, ...values);
         return party(Number(lastInsertRowid));
       }, `A ${type} with this name already exists.`);
     },
@@ -239,13 +321,15 @@ export function openStore(path = ':memory:') {
     ledger(partyId) {
       const p = party(partyId);
       const bills = p.type === 'customer'
-        ? all(`SELECT date, 'Sale ' || invoice_no AS detail, total AS debit, 0 AS credit, 'sales/' || id AS link, id FROM sales WHERE customer_id = ?`, p.id)
-        : all(`SELECT date, 'Purchase ' || bill_no AS detail, total AS debit, 0 AS credit, 'purchases/' || id AS link, id FROM purchases WHERE supplier_id = ?`, p.id);
+        ? all(`SELECT date, 'Sale ' || invoice_no AS detail, total AS debit, 0 AS credit, 'sales/' || id AS link, id FROM sales WHERE customer_id = ? AND cancelled = 0`, p.id)
+        : all(`SELECT date, 'Purchase ' || bill_no AS detail, total AS debit, 0 AS credit, 'purchases/' || id AS link, id FROM purchases WHERE supplier_id = ? AND cancelled = 0`, p.id);
       const paid = all(`SELECT date, CASE WHEN note = '' THEN mode ELSE mode || ' · ' || note END AS detail,
                                0 AS debit, amount AS credit, NULL AS link, id FROM payments WHERE party_id = ?`, p.id)
         .map(row => ({ ...row, detail: `${p.type === 'customer' ? 'Receipt' : 'Payment'} (${row.detail})` }));
+      const returned = all(`SELECT date, CASE WHEN kind = 'sale' THEN 'Sales return ' ELSE 'Purchase return ' END || note_no AS detail,
+                                   0 AS debit, total AS credit, 'returns/' || id AS link, id FROM returns WHERE party_id = ?`, p.id);
       let balance = p.opening_balance;
-      const entries = [...bills, ...paid]
+      const entries = [...bills, ...returned, ...paid]
         .sort((a, b) => a.date.localeCompare(b.date) || a.debit - b.debit || a.id - b.id)
         .map(({ id, ...entry }) => ({ ...entry, balance: (balance = round2(balance + entry.debit - entry.credit)) }));
       return { party: p, opening: p.opening_balance, entries, balance: round2(balance) };
@@ -294,7 +378,7 @@ export function openStore(path = ':memory:') {
       });
     },
     listPurchases() {
-      return all(`SELECT pu.id, pu.bill_no, pu.date, pu.total, p.name AS party
+      return all(`SELECT pu.id, pu.bill_no, pu.date, pu.total, pu.cancelled, p.name AS party
                   FROM purchases pu JOIN parties p ON p.id = pu.supplier_id ORDER BY pu.date DESC, pu.id DESC LIMIT 200`);
     },
     getPurchase(id) {
@@ -356,7 +440,7 @@ export function openStore(path = ':memory:') {
       });
     },
     listSales() {
-      return all(`SELECT s.id, s.invoice_no, s.date, s.total, p.name AS party
+      return all(`SELECT s.id, s.invoice_no, s.date, s.total, s.cancelled, p.name AS party
                   FROM sales s JOIN parties p ON p.id = s.customer_id ORDER BY s.date DESC, s.id DESC LIMIT 200`);
     },
     getSale(id) {
@@ -368,6 +452,99 @@ export function openStore(path = ':memory:') {
         lines: all(`SELECT l.*, i.name AS item, i.pack, i.hsn, b.batch_no, b.expiry, b.mrp
                     FROM sale_lines l JOIN items i ON i.id = l.item_id JOIN batches b ON b.id = l.batch_id
                     WHERE l.sale_id = ? ORDER BY l.id`, sale.id),
+      };
+    },
+
+    // Cancelling keeps the bill for the record, reverses its stock movement and
+    // drops it from balances and reports.
+    cancelSale(id) {
+      return transaction(() => {
+        const sale = this.getSale(id);
+        if (!sale) throw new ValidationError('Sale not found.');
+        if (sale.cancelled) throw new ValidationError('This invoice is already cancelled.');
+        for (const l of sale.lines) run('UPDATE batches SET qty = qty + ? WHERE id = ?', l.qty + l.free, l.batch_id);
+        run('UPDATE sales SET cancelled = 1 WHERE id = ?', sale.id);
+        return this.getSale(sale.id);
+      });
+    },
+    cancelPurchase(id) {
+      return transaction(() => {
+        const purchase = this.getPurchase(id);
+        if (!purchase) throw new ValidationError('Purchase not found.');
+        if (purchase.cancelled) throw new ValidationError('This purchase is already cancelled.');
+        const needed = new Map();
+        for (const l of purchase.lines) needed.set(l.batch_id, (needed.get(l.batch_id) ?? 0) + l.qty + l.free);
+        for (const [batchId, qty] of needed) {
+          const batch = get('SELECT qty, batch_no FROM batches WHERE id = ?', batchId);
+          if (batch.qty < qty) {
+            throw new ValidationError(`Can’t cancel: some stock from batch ${batch.batch_no} has already been sold or returned.`);
+          }
+          run('UPDATE batches SET qty = qty - ? WHERE id = ?', qty, batchId);
+        }
+        run('UPDATE purchases SET cancelled = 1 WHERE id = ?', purchase.id);
+        return this.getPurchase(purchase.id);
+      });
+    },
+
+    // ── returns ── (sale return = credit note, purchase return = debit note)
+    createReturn(input) {
+      const kind = input.kind === 'purchase' ? 'purchase' : input.kind === 'sale' ? 'sale' : null;
+      if (!kind) throw new ValidationError('Return type must be sale or purchase.');
+      const p = party(input.party_id, kind === 'sale' ? 'customer' : 'supplier');
+      const date = isoDate(input.date);
+      const reason = text(input.reason, 'Reason', { max: 100 });
+      // Goods back from a customer may be unsaleable (expired, damaged); then stock is not increased.
+      const restock = kind === 'purchase' || input.restock !== false ? 1 : 0;
+      return transaction(() => {
+        const prepared = lines(input.lines).map((line, index) => {
+          const n = `Line ${index + 1}`;
+          const batch = get('SELECT * FROM batches WHERE id = ?', number(line.batch_id, `${n} batch`, { integer: true }));
+          if (!batch) throw new ValidationError(`${n}: batch not found.`);
+          const it = item(batch.item_id);
+          const qty = number(line.qty, `${n} quantity`, { min: 1, max: 1e6, integer: true });
+          const rate = number(line.rate, `${n} rate`, { max: 1e7, fallback: kind === 'sale' ? batch.sale_rate : batch.purchase_rate });
+          const taxable = round2(qty * rate);
+          return { batch, it, qty, rate, taxable, tax: round2(taxable * it.gst_rate / 100) };
+        });
+        if (kind === 'purchase') {
+          const needed = new Map();
+          for (const l of prepared) needed.set(l.batch.id, (needed.get(l.batch.id) ?? 0) + l.qty);
+          for (const l of prepared) {
+            if (needed.get(l.batch.id) > l.batch.qty) {
+              throw new ValidationError(`Only ${l.batch.qty} of ${l.it.name} batch ${l.batch.batch_no} in stock.`);
+            }
+          }
+        }
+        const taxable = round2(prepared.reduce((s, l) => s + l.taxable, 0));
+        const tax = round2(prepared.reduce((s, l) => s + l.tax, 0));
+        const next = get('SELECT COUNT(*) + 1 AS n FROM returns WHERE kind = ?', kind).n;
+        const { lastInsertRowid } = run(
+          'INSERT INTO returns (kind, note_no, party_id, date, reason, restock, taxable, tax, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          kind, `${kind === 'sale' ? 'CN' : 'DN'}-${String(next).padStart(5, '0')}`, p.id, date, reason, restock,
+          taxable, tax, round2(taxable + tax));
+        const returnId = Number(lastInsertRowid);
+        for (const l of prepared) {
+          if (kind === 'purchase') run('UPDATE batches SET qty = qty - ? WHERE id = ?', l.qty, l.batch.id);
+          else if (restock) run('UPDATE batches SET qty = qty + ? WHERE id = ?', l.qty, l.batch.id);
+          run(`INSERT INTO return_lines (return_id, item_id, batch_id, qty, rate, gst_rate, taxable, tax)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, returnId, l.it.id, l.batch.id, l.qty, l.rate, l.it.gst_rate, l.taxable, l.tax);
+        }
+        return this.getReturn(returnId);
+      });
+    },
+    listReturns() {
+      return all(`SELECT r.id, r.kind, r.note_no, r.date, r.total, p.name AS party
+                  FROM returns r JOIN parties p ON p.id = r.party_id ORDER BY r.date DESC, r.id DESC LIMIT 200`);
+    },
+    getReturn(id) {
+      const ret = get('SELECT * FROM returns WHERE id = ?', number(id, 'Return', { integer: true }));
+      if (!ret) return null;
+      return {
+        ...ret,
+        party: party(ret.party_id),
+        lines: all(`SELECT l.*, 0 AS free, i.name AS item, i.pack, i.hsn, b.batch_no, b.expiry, b.mrp
+                    FROM return_lines l JOIN items i ON i.id = l.item_id JOIN batches b ON b.id = l.batch_id
+                    WHERE l.return_id = ? ORDER BY l.id`, ret.id),
       };
     },
 
@@ -384,12 +561,18 @@ export function openStore(path = ':memory:') {
     // ── reports ──
     stockReport(q = '') {
       return all(`
-        SELECT i.id, i.name, i.manufacturer, i.pack, COALESCE(SUM(b.qty), 0) AS stock,
+        SELECT i.id, i.name, i.manufacturer, i.pack, i.reorder_level, COALESCE(SUM(b.qty), 0) AS stock,
                COALESCE(SUM(b.qty * b.purchase_rate), 0) AS value, MIN(CASE WHEN b.qty > 0 THEN b.expiry END) AS next_expiry
         FROM items i LEFT JOIN batches b ON b.item_id = i.id
         WHERE i.name LIKE ? OR i.manufacturer LIKE ?
         GROUP BY i.id ORDER BY i.name LIMIT 200`, `%${q}%`, `%${q}%`)
         .map(row => ({ ...row, value: round2(row.value) }));
+    },
+    lowStock() {
+      return all(`
+        SELECT i.id, i.name, i.manufacturer, i.pack, i.reorder_level, COALESCE(SUM(b.qty), 0) AS stock
+        FROM items i LEFT JOIN batches b ON b.item_id = i.id
+        WHERE i.reorder_level > 0 GROUP BY i.id HAVING stock <= i.reorder_level ORDER BY stock, i.name LIMIT 500`);
     },
     // In-stock batches expiring within `days`, expired ones included.
     expiryReport(days = 90, now = new Date()) {
@@ -408,13 +591,77 @@ export function openStore(path = ':memory:') {
       const sum = (sql, ...params) => round2(get(sql, ...params).v ?? 0);
       const expiry = this.expiryReport(90, now);
       return {
-        salesToday: sum('SELECT SUM(total) AS v FROM sales WHERE date = ?', day),
-        salesMonth: sum('SELECT SUM(total) AS v FROM sales WHERE date LIKE ?', `${day.slice(0, 7)}%`),
+        salesToday: sum('SELECT SUM(total) AS v FROM sales WHERE cancelled = 0 AND date = ?', day),
+        salesMonth: sum('SELECT SUM(total) AS v FROM sales WHERE cancelled = 0 AND date LIKE ?', `${day.slice(0, 7)}%`),
         receivable: sum(`SELECT SUM(${BALANCE}) AS v FROM parties p WHERE p.type = 'customer'`),
         payable: sum(`SELECT SUM(${BALANCE}) AS v FROM parties p WHERE p.type = 'supplier'`),
         stockValue: sum('SELECT SUM(qty * purchase_rate) AS v FROM batches'),
         expired: expiry.filter(b => b.expired).length,
         expiringSoon: expiry.filter(b => !b.expired).length,
+        lowStock: this.lowStock().length,
+      };
+    },
+
+    // Bills in a date range, cancelled ones left out.
+    register(kind, from, to) {
+      const [a, b] = range(from, to);
+      if (kind === 'sales') {
+        return all(`SELECT s.date, s.invoice_no AS number, p.name AS party, p.gstin, s.taxable, s.tax, s.total
+                    FROM sales s JOIN parties p ON p.id = s.customer_id
+                    WHERE s.cancelled = 0 AND s.date BETWEEN ? AND ? ORDER BY s.date, s.id`, a, b);
+      }
+      if (kind === 'purchases') {
+        return all(`SELECT pu.date, pu.bill_no AS number, p.name AS party, p.gstin, pu.taxable, pu.tax, pu.total
+                    FROM purchases pu JOIN parties p ON p.id = pu.supplier_id
+                    WHERE pu.cancelled = 0 AND pu.date BETWEEN ? AND ? ORDER BY pu.date, pu.id`, a, b);
+      }
+      throw new ValidationError('Register must be sales or purchases.');
+    },
+
+    // Totals, GST by rate, HSN summary and estimated gross profit for a period.
+    // Returns are netted off the side they belong to.
+    summary(from, to) {
+      const [a, b] = range(from, to);
+      const one = (sql, ...params) => {
+        const r = get(sql, ...params);
+        return { count: r.n, taxable: round2(r.taxable ?? 0), tax: round2(r.tax ?? 0), total: round2(r.total ?? 0) };
+      };
+      const totals = 'COUNT(*) AS n, SUM(taxable) AS taxable, SUM(tax) AS tax, SUM(total) AS total';
+      const byRate = new Map();
+      const addRate = (rows, key, sign) => {
+        for (const r of rows) {
+          const entry = byRate.get(r.gst_rate) ?? { rate: r.gst_rate, salesTaxable: 0, salesTax: 0, purchaseTaxable: 0, purchaseTax: 0 };
+          entry[`${key}Taxable`] = round2(entry[`${key}Taxable`] + sign * r.taxable);
+          entry[`${key}Tax`] = round2(entry[`${key}Tax`] + sign * r.tax);
+          byRate.set(r.gst_rate, entry);
+        }
+      };
+      const rateRows = (lineTable, headTable, key, where) => all(
+        `SELECT l.gst_rate, SUM(l.taxable) AS taxable, SUM(l.tax) AS tax FROM ${lineTable} l
+         JOIN ${headTable} d ON d.id = l.${key} WHERE ${where} AND d.date BETWEEN ? AND ? GROUP BY l.gst_rate`, a, b);
+      addRate(rateRows('sale_lines', 'sales', 'sale_id', 'd.cancelled = 0'), 'sales', 1);
+      addRate(rateRows('return_lines', 'returns', 'return_id', "d.kind = 'sale'"), 'sales', -1);
+      addRate(rateRows('purchase_lines', 'purchases', 'purchase_id', 'd.cancelled = 0'), 'purchase', 1);
+      addRate(rateRows('return_lines', 'returns', 'return_id', "d.kind = 'purchase'"), 'purchase', -1);
+
+      const margin = get(`SELECT SUM(l.taxable - (l.qty + l.free) * b.purchase_rate) AS v FROM sale_lines l
+                          JOIN sales d ON d.id = l.sale_id JOIN batches b ON b.id = l.batch_id
+                          WHERE d.cancelled = 0 AND d.date BETWEEN ? AND ?`, a, b).v ?? 0;
+      const returnedMargin = get(`SELECT SUM(l.taxable - d.restock * l.qty * b.purchase_rate) AS v FROM return_lines l
+                                  JOIN returns d ON d.id = l.return_id JOIN batches b ON b.id = l.batch_id
+                                  WHERE d.kind = 'sale' AND d.date BETWEEN ? AND ?`, a, b).v ?? 0;
+      return {
+        from: a, to: b,
+        sales: one(`SELECT ${totals} FROM sales WHERE cancelled = 0 AND date BETWEEN ? AND ?`, a, b),
+        purchases: one(`SELECT ${totals} FROM purchases WHERE cancelled = 0 AND date BETWEEN ? AND ?`, a, b),
+        salesReturns: one(`SELECT ${totals} FROM returns WHERE kind = 'sale' AND date BETWEEN ? AND ?`, a, b),
+        purchaseReturns: one(`SELECT ${totals} FROM returns WHERE kind = 'purchase' AND date BETWEEN ? AND ?`, a, b),
+        gstByRate: [...byRate.values()].sort((x, y) => x.rate - y.rate),
+        hsn: all(`SELECT i.hsn, l.gst_rate, SUM(l.qty + l.free) AS qty, SUM(l.taxable) AS taxable, SUM(l.tax) AS tax
+                  FROM sale_lines l JOIN sales d ON d.id = l.sale_id JOIN items i ON i.id = l.item_id
+                  WHERE d.cancelled = 0 AND d.date BETWEEN ? AND ? GROUP BY i.hsn, l.gst_rate ORDER BY i.hsn, l.gst_rate`, a, b)
+          .map(r => ({ ...r, taxable: round2(r.taxable), tax: round2(r.tax) })),
+        grossProfit: round2(margin - returnedMargin),
       };
     },
   };

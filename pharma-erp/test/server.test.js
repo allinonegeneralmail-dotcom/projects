@@ -21,13 +21,13 @@ async function start() {
     try { json = JSON.parse(textBody); } catch { /* static file */ }
     return { status: res.status, json, text: textBody, headers: res.headers };
   };
-  return { call, forget: () => { cookie = ''; }, stop: () => new Promise(resolve => server.close(resolve)) };
+  return { call, forget: () => { cookie = ''; }, swap: next => { const old = cookie; cookie = next; return old; }, stop: () => new Promise(resolve => server.close(resolve)) };
 }
 
 test('setup, login, protected routes and a sale over HTTP', async () => {
   const app = await start();
   try {
-    assert.deepEqual((await app.call('GET', '/api/session')).json, { setup: false, signedIn: false });
+    assert.deepEqual((await app.call('GET', '/api/session')).json, { setup: false, signedIn: false, user: null });
     assert.equal((await app.call('GET', '/api/items')).status, 401);
     assert.equal((await app.call('POST', '/api/setup', { password: 'short' })).status, 422);
 
@@ -38,8 +38,8 @@ test('setup, login, protected routes and a sale over HTTP', async () => {
 
     app.forget();
     assert.equal((await app.call('GET', '/api/company')).status, 401);
-    assert.equal((await app.call('POST', '/api/login', { password: 'wrong password' })).status, 401);
-    assert.equal((await app.call('POST', '/api/login', { password: 'correct horse' })).status, 200);
+    assert.equal((await app.call('POST', '/api/login', { username: 'admin', password: 'wrong password' })).status, 401);
+    assert.equal((await app.call('POST', '/api/login', { username: 'admin', password: 'correct horse' })).status, 200);
     assert.equal((await app.call('GET', '/api/company')).json.name, 'Demo');
 
     const supplier = (await app.call('POST', '/api/parties', { type: 'supplier', name: 'Acme' })).json;
@@ -91,8 +91,63 @@ test('repeated wrong passwords are locked out', async () => {
   try {
     await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo' } });
     app.forget();
-    for (let i = 0; i < 5; i++) assert.equal((await app.call('POST', '/api/login', { password: 'nope nope' })).status, 401);
-    assert.equal((await app.call('POST', '/api/login', { password: 'correct horse' })).status, 429);
+    for (let i = 0; i < 5; i++) assert.equal((await app.call('POST', '/api/login', { username: 'admin', password: 'nope nope' })).status, 401);
+    assert.equal((await app.call('POST', '/api/login', { username: 'admin', password: 'correct horse' })).status, 429);
+  } finally {
+    await app.stop();
+  }
+});
+
+test('staff are kept out of admin actions; deactivating a user ends their session', async () => {
+  const app = await start();
+  try {
+    await app.call('POST', '/api/setup', { password: 'correct horse', username: 'owner', name: 'Owner', company: { name: 'Demo' } });
+    assert.equal((await app.call('GET', '/api/session')).json.user.role, 'admin');
+    assert.equal((await app.call('POST', '/api/users', { username: 'ravi', name: 'Ravi', role: 'staff', password: 'short' })).status, 422);
+    const ravi = (await app.call('POST', '/api/users', { username: 'ravi', name: 'Ravi', role: 'staff', password: 'ravi-password' })).json;
+    assert.equal(ravi.role, 'staff');
+    assert.equal(ravi.hash, undefined);
+    assert.equal((await app.call('POST', '/api/users', { username: 'RAVI', name: 'Dup', password: 'ravi-password' })).status, 422);
+    const owner = (await app.call('GET', '/api/users')).json.find(u => u.username === 'owner');
+    assert.match((await app.call('PUT', `/api/users/${owner.id}`, { role: 'staff' })).json.error, /at least one active admin/);
+
+    const admin = app.swap('');
+    assert.equal((await app.call('POST', '/api/login', { username: 'ravi', password: 'ravi-password' })).status, 200);
+    assert.equal((await app.call('GET', '/api/items')).status, 200);
+    assert.equal((await app.call('GET', '/api/users')).status, 403);
+    assert.equal((await app.call('PUT', '/api/company', { name: 'Hacked' })).status, 403);
+    assert.equal((await app.call('POST', '/api/sales/1/cancel', {})).status, 403);
+    assert.equal((await app.call('PUT', '/api/me/password', { current: 'wrong', password: 'new-password-1' })).status, 422);
+    assert.equal((await app.call('PUT', '/api/me/password', { current: 'ravi-password', password: 'new-password-1' })).status, 200);
+
+    const staff = app.swap(admin);
+    assert.equal((await app.call('PUT', `/api/users/${ravi.id}`, { active: false })).json.active, 0);
+    app.swap(staff);
+    assert.equal((await app.call('GET', '/api/items')).status, 401);
+    assert.equal((await app.call('POST', '/api/login', { username: 'ravi', password: 'new-password-1' })).status, 401);
+  } finally {
+    await app.stop();
+  }
+});
+
+test('register CSV downloads and neutralises formula cells', async () => {
+  const app = await start();
+  try {
+    await app.call('POST', '/api/setup', { password: 'correct horse', company: { name: 'Demo' } });
+    const supplier = (await app.call('POST', '/api/parties', { type: 'supplier', name: 'Acme' })).json;
+    const customer = (await app.call('POST', '/api/parties', { type: 'customer', name: '=HYPERLINK("x"), Evil' })).json;
+    const item = (await app.call('POST', '/api/items', { name: 'Item A', gst_rate: 5 })).json;
+    await app.call('POST', '/api/purchases', {
+      supplier_id: supplier.id, bill_no: 'P1', date: '2026-11-01',
+      lines: [{ item_id: item.id, batch_no: 'X1', expiry: '2099-01', qty: 20, rate: 5, mrp: 12, sale_rate: 10 }],
+    });
+    const [batch] = (await app.call('GET', `/api/items/${item.id}/batches`)).json;
+    await app.call('POST', '/api/sales', { customer_id: customer.id, date: '2026-12-01', lines: [{ batch_id: batch.id, qty: 2 }] });
+    const res = await app.call('GET', '/api/reports/register.csv?kind=sales&from=2026-12-01&to=2026-12-31');
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-disposition'), /attachment; filename="sales-2026-12-01-to-2026-12-31\.csv"/);
+    assert.match(res.text, /2026-12-01,INV-00001,"'=HYPERLINK\(""x""\), Evil",,20,1,21/);
+    assert.equal((await app.call('GET', '/api/reports/register.csv?kind=sales&from=bad&to=2026-12-31')).status, 422);
   } finally {
     await app.stop();
   }

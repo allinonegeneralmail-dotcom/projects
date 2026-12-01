@@ -2,6 +2,8 @@
 // names typed by users can't inject markup.
 
 const root = document.getElementById('app');
+let me = null; // signed-in user: { id, username, name, role }
+const isAdmin = () => me?.role === 'admin';
 
 // ── helpers ───────────────────────────────────────────────────────────────
 function h(tag, props, ...kids) {
@@ -38,6 +40,7 @@ async function api(method, path, body) {
 
 const inr = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
 const money = n => inr.format(n || 0);
+const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const round2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
 const todayIso = () => {
   const d = new Date();
@@ -150,12 +153,14 @@ function authScreen(session) {
       h('p', { class: 'muted' }, 'Enter your business details and choose a password. Anyone opening this app will need it.'),
       form('Create account', async data => {
         if (data.password !== data.confirm) throw new ApiError('The two passwords don’t match.');
-        await api('POST', '/setup', { password: data.password, company: data });
+        await api('POST', '/setup', { password: data.password, username: data.username, name: data.owner, company: data });
         location.hash = '#/';
         boot();
       },
       field('Business name', input('name', { required: true, autocomplete: 'organization' })),
       field('State', stateInput(''), 'Decides whether a bill is charged CGST + SGST or IGST.'), statesList(),
+      field('Your name', input('owner', { autocomplete: 'name' })),
+      field('Username', input('username', { value: 'admin', autocomplete: 'username', autocapitalize: 'none' }), 'You sign in with this.'),
       field('Password', input('password', { type: 'password', autocomplete: 'new-password' }), 'At least 8 characters.'),
       field('Confirm password', input('confirm', { type: 'password', autocomplete: 'new-password' }))),
     ]
@@ -163,9 +168,10 @@ function authScreen(session) {
       h('h1', null, 'Pharma ERP'),
       h('p', { class: 'muted' }, 'Sign in to continue.'),
       form('Sign in', async data => {
-        await api('POST', '/login', { password: data.password });
+        await api('POST', '/login', { username: data.username, password: data.password });
         boot();
-      }, field('Password', input('password', { type: 'password', autocomplete: 'current-password' }))),
+      }, field('Username', input('username', { autocomplete: 'username', autocapitalize: 'none' })),
+      field('Password', input('password', { type: 'password', autocomplete: 'current-password' }))),
     ];
   root.replaceChildren(h('div', { class: 'auth' }, ...content));
 }
@@ -181,7 +187,8 @@ async function home() {
       stat('Stock value', money(d.stockValue), 'stock'),
       stat('Customers owe you', money(d.receivable), 'outstanding/customer'),
       stat('You owe suppliers', money(d.payable), 'outstanding/supplier'),
-      stat('Expiring in 90 days', `${d.expiringSoon} batches`, 'expiry')),
+      stat('Expiring in 90 days', count(d.expiringSoon, 'batch', 'batches'), 'expiry'),
+      stat('Low stock', count(d.lowStock, 'item'), 'low-stock')),
     d.expired > 0 && h('p', { class: 'alert', style: 'margin-top:16px' },
       `${d.expired} expired ${d.expired === 1 ? 'batch is' : 'batches are'} still in stock. `, h('a', { href: '#/expiry' }, 'Review expiry')),
     h('div', { class: 'actions' },
@@ -191,16 +198,18 @@ async function home() {
 async function salesList() {
   const sales = await api('GET', '/sales');
   return page('Sales', { action: link('New sale', 'sales/new', 'btn primary') },
-    list(sales, s => row(`sales/${s.id}`, s.party, `${s.invoice_no} · ${showDate(s.date)}`, money(s.total)),
+    list(sales, s => row(`sales/${s.id}`, s.party, `${s.invoice_no} · ${showDate(s.date)}`, money(s.total), s.cancelled ? cancelledTag() : null),
       empty('No sales yet. Your invoices will appear here.', link('Create first sale', 'sales/new', 'btn primary'))));
 }
 
 async function purchasesList() {
   const purchases = await api('GET', '/purchases');
   return page('Purchases', { action: link('Add purchase', 'purchases/new', 'btn primary') },
-    list(purchases, p => row(`purchases/${p.id}`, p.party, `Bill ${p.bill_no} · ${showDate(p.date)}`, money(p.total)),
+    list(purchases, p => row(`purchases/${p.id}`, p.party, `Bill ${p.bill_no} · ${showDate(p.date)}`, money(p.total), p.cancelled ? cancelledTag() : null),
       empty('No purchases yet. Add a supplier bill to bring stock in.', link('Add first purchase', 'purchases/new', 'btn primary'))));
 }
+
+const cancelledTag = () => h('span', { class: 'tag danger' }, 'Cancelled');
 
 const searchParties = type => async q => (await api('GET', `/parties?type=${type}&q=${encodeURIComponent(q)}`))
   .map(p => ({ value: p, label: p.name, sub: p.state || undefined }));
@@ -208,19 +217,19 @@ const searchItems = async q => (await api('GET', `/items?q=${encodeURIComponent(
   .map(i => ({ value: i, label: i.name, sub: `${i.pack ? `${i.pack} · ` : ''}Stock ${i.stock}` }));
 
 // Shared shell for the sale and purchase entry screens.
-function billForm({ title, back, partyType, partyLabel, extraFields, lineEditor, lineSummary, lineAmounts, submitLabel, submit }) {
+function billForm({ title, back, partyType, partyLabel, partyInfo, extraFields, lineEditor, lineSummary, lineAmounts, submitLabel, submit }) {
   const state = { party: null, item: null, lines: [] };
   const partySlot = h('div');
   const editorSlot = h('div', { class: 'stack' });
   const linesSlot = h('div');
 
-  const drawParty = () => partySlot.replaceChildren(state.party
-    ? chosen(partyLabel, state.party.name, () => { state.party = null; drawParty(); })
-    : picker({
+  const drawParty = () => partySlot.replaceChildren(...(state.party
+    ? [chosen(partyLabel, state.party.name, () => { state.party = null; drawParty(); }), partyInfo?.(state.party)].filter(Boolean)
+    : [picker({
       label: partyLabel, placeholder: 'Search by name', search: searchParties(partyType),
       onPick: p => { state.party = p; drawParty(); },
       emptyHint: h('span', null, `No ${partyType}s match. `, h('a', { href: `#/parties/new?type=${partyType}` }, `Add a ${partyType}`)),
-    }));
+    })]));
 
   const drawEditor = async () => {
     if (!state.item) {
@@ -301,6 +310,12 @@ const need = (value, message, { integer = false, min = 0 } = {}) => {
 function saleForm() {
   return billForm({
     title: 'New sale', back: ['sales', 'Sales'], partyType: 'customer', partyLabel: 'Customer',
+    partyInfo(p) {
+      const over = p.credit_limit > 0 && p.balance >= p.credit_limit;
+      return h('p', { class: 'muted' }, `Owes you ${money(p.balance)}`,
+        p.credit_limit > 0 && ` · Credit limit ${money(p.credit_limit)} `,
+        over && h('span', { class: 'tag danger' }, 'Limit reached'));
+    },
     extraFields: [field('Invoice date', input('date', { type: 'date', value: todayIso(), required: true }))],
     submitLabel: 'Save sale',
     async lineEditor(item, done) {
@@ -315,6 +330,10 @@ function saleForm() {
         rate: numberInput('', { value: batches[0].sale_rate }), disc: numberInput('', { value: 0, max: 100 }),
       };
       batch.addEventListener('change', () => { f.rate.value = batches.find(b => b.id === Number(batch.value)).sale_rate; });
+      const scheme = item.scheme_qty > 0 && item.scheme_free > 0;
+      if (scheme) {
+        f.qty.addEventListener('input', () => { f.free.value = Math.floor((Number(f.qty.value) || 0) / item.scheme_qty) * item.scheme_free; });
+      }
       const { alert, button } = lineFields(f, 'Add line', v => {
         const b = batches.find(x => x.id === Number(v.batch));
         const qty = need(v.qty, 'Enter a whole-number quantity.', { integer: true });
@@ -328,7 +347,8 @@ function saleForm() {
         field('Batch', batch, 'Earliest expiry is listed first.'),
         h('div', { class: 'grid2 wide' },
           field('Quantity', f.qty), field('Free', f.free), field('Rate (₹)', f.rate), field('Discount %', f.disc)),
-        h('small', null, `MRP ${money(batches[0].mrp)} · GST ${item.gst_rate}%`), alert, button,
+        h('small', null, `MRP ${money(batches[0].mrp)} · GST ${item.gst_rate}%`,
+          scheme && ` · Scheme ${item.scheme_qty} + ${item.scheme_free} free (filled in for you)`), alert, button,
       ];
     },
     lineSummary: l => `${l.batch.batch_no} · exp ${showExpiry(l.batch.expiry)} · ${l.qty}${l.free ? ` + ${l.free} free` : ''} × ${money(l.rate)}${l.disc ? ` − ${l.disc}%` : ''}`,
@@ -402,24 +422,53 @@ function partyBlock(heading, p) {
 }
 
 async function billView(kind, id) {
-  const sale = kind === 'sales';
   const [doc, company] = await Promise.all([api('GET', `/${kind}/${id}`), api('GET', '/company')]);
+  const sale = kind === 'sales';
+  const ret = kind === 'returns';
+  const fromCustomer = sale || (ret && doc.kind === 'sale');
+  const title = sale ? `Invoice ${doc.invoice_no}` : ret ? `${doc.kind === 'sale' ? 'Credit note' : 'Debit note'} ${doc.note_no}` : `Purchase bill ${doc.bill_no}`;
+  const back = sale ? ['sales', 'Sales'] : ret ? ['returns', 'Returns'] : ['purchases', 'Purchases'];
   const th = (label, num) => h('th', { class: num && 'num', scope: 'col' }, label);
   const td = (value, num) => h('td', { class: num && 'num' }, value);
   const taxRows = !sale
     ? [['GST', doc.tax]]
     : doc.interstate ? [['IGST', doc.tax]] : [['CGST', round2(doc.tax / 2)], ['SGST', round2(doc.tax - round2(doc.tax / 2))]];
-  return page(sale ? `Invoice ${doc.invoice_no}` : `Purchase bill ${doc.bill_no}`, { back: [kind, sale ? 'Sales' : 'Purchases'] },
-    h('p', { class: 'muted' }, showDate(doc.date)),
+
+  const confirmSlot = h('div');
+  const noun = sale ? 'invoice' : 'purchase';
+  const askCancel = () => {
+    const alert = h('p', { class: 'alert', role: 'alert', hidden: true });
+    confirmSlot.replaceChildren(h('div', { class: 'panel stack', role: 'group', 'aria-label': `Cancel ${noun}` },
+      h('p', null, sale
+        ? `Cancel invoice ${doc.invoice_no}? Its stock goes back on the shelf and it stops counting towards ${doc.party.name}’s balance. This can’t be undone.`
+        : `Cancel purchase bill ${doc.bill_no}? Its stock is removed and it stops counting towards what you owe ${doc.party.name}. This can’t be undone.`),
+      alert,
+      h('div', { class: 'actions' },
+        h('button', {
+          class: 'btn danger', type: 'button',
+          onclick: async () => {
+            try { await api('POST', `/${kind}/${id}/cancel`, {}); render(); } catch (err) { alert.textContent = err.message; alert.hidden = false; }
+          },
+        }, `Cancel ${noun}`),
+        h('button', { class: 'btn', type: 'button', onclick: () => confirmSlot.replaceChildren() }, `Keep ${noun}`))));
+    confirmSlot.querySelector('button').focus();
+  };
+
+  return page(title, { back },
+    h('p', { class: 'muted' }, showDate(doc.date), ret && doc.reason && ` · ${doc.reason}`,
+      ret && doc.kind === 'sale' && !doc.restock && ' · Not returned to stock'),
+    doc.cancelled ? h('p', { class: 'alert' }, `This ${noun} was cancelled. It is kept for your records only.`) : null,
     h('div', { class: 'doc-head' },
-      partyBlock(sale ? 'Sold by' : 'Supplier', sale ? company : doc.party),
-      partyBlock(sale ? 'Billed to' : 'Received by', sale ? doc.party : company)),
+      partyBlock(sale ? 'Sold by' : fromCustomer ? 'Returned by' : ret ? 'Returned by' : 'Supplier',
+        sale ? company : fromCustomer ? doc.party : ret ? company : doc.party),
+      partyBlock(sale ? 'Billed to' : fromCustomer ? 'Returned to' : ret ? 'Returned to' : 'Received by',
+        sale ? doc.party : fromCustomer ? company : ret ? doc.party : company)),
     h('div', { class: 'scroll' }, h('table', null,
-      h('thead', null, h('tr', null, th('Item'), th('Batch'), th('Exp'), th('Qty', true), th('Free', true),
+      h('thead', null, h('tr', null, th('Item'), th('Batch'), th('Exp'), th('Qty', true), !ret && th('Free', true),
         th('Rate', true), sale && th('Disc %', true), th('GST %', true), th('Taxable', true))),
       h('tbody', null, doc.lines.map(l => h('tr', null,
         td(h('span', null, l.item, l.hsn && h('small', null, ` HSN ${l.hsn}`))), td(l.batch_no), td(showExpiry(l.expiry)),
-        td(String(l.qty), true), td(String(l.free), true), td(money(l.rate), true), sale && td(String(l.disc), true),
+        td(String(l.qty), true), !ret && td(String(l.free), true), td(money(l.rate), true), sale && td(String(l.disc), true),
         td(String(l.gst_rate), true), td(money(l.taxable), true)))))),
     h('div', { class: 'totals' },
       h('div', null, h('span', null, 'Taxable'), h('span', { class: 'num' }, money(doc.taxable))),
@@ -427,8 +476,66 @@ async function billView(kind, id) {
       h('div', { class: 'grand' }, h('span', null, 'Total'), h('span', { class: 'num' }, money(doc.total)))),
     h('div', { class: 'actions' },
       h('button', { class: 'btn', type: 'button', onclick: () => window.print() }, 'Print'),
-      link(sale ? 'Record receipt' : 'Record payment', `payments/new?party=${doc.party.id}`),
-      link('View ledger', `parties/${doc.party.id}`)));
+      !ret && !doc.cancelled && link(sale ? 'Record receipt' : 'Record payment', `payments/new?party=${doc.party.id}`),
+      link('View ledger', `parties/${doc.party.id}`),
+      !ret && !doc.cancelled && isAdmin() && h('button', { class: 'btn danger', type: 'button', onclick: askCancel }, `Cancel ${noun}`)),
+    confirmSlot);
+}
+
+async function returnsList() {
+  const rows = await api('GET', '/returns');
+  return page('Returns', { back: ['more', 'More'] },
+    h('div', { class: 'actions' }, link('Add sales return', 'returns/new?kind=sale', 'btn primary'), link('Add purchase return', 'returns/new?kind=purchase')),
+    list(rows, r => row(`returns/${r.id}`, r.party, `${r.kind === 'sale' ? 'Sales return' : 'Purchase return'} ${r.note_no} · ${showDate(r.date)}`, money(r.total)),
+      empty('No returns yet. Goods coming back from customers, or going back to suppliers, are recorded here.')));
+}
+
+function returnForm(query) {
+  const sale = query.get('kind') !== 'purchase';
+  return billForm({
+    title: sale ? 'Sales return' : 'Purchase return', back: ['returns', 'Returns'],
+    partyType: sale ? 'customer' : 'supplier', partyLabel: sale ? 'Returned by customer' : 'Returned to supplier',
+    extraFields: [
+      h('div', { class: 'grid2' },
+        field('Date', input('date', { type: 'date', value: todayIso(), required: true })),
+        field('Reason', input('reason', { placeholder: sale ? 'Wrong item, damaged…' : 'Expired, damaged…' }))),
+      sale && h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'restock', checked: true }),
+        h('span', null, 'Put the goods back into stock', h('small', { style: 'display:block' }, 'Untick for expired or damaged goods.'))),
+    ],
+    submitLabel: sale ? 'Save sales return' : 'Save purchase return',
+    async lineEditor(item, done) {
+      const batches = await api('GET', `/items/${item.id}/batches${sale ? '?all=1' : ''}`);
+      if (!batches.length) {
+        return [h('p', { class: 'alert' }, sale ? `${item.name} has never been purchased, so there is no batch to return.` : `${item.name} is out of stock.`)];
+      }
+      const rateOf = b => (sale ? b.sale_rate : b.purchase_rate);
+      const batch = h('select', null, batches.map(b => h('option', { value: b.id },
+        `${b.batch_no} · exp ${showExpiry(b.expiry)} · ${b.qty} in stock`)));
+      const f = { batch, qty: numberInput('', { step: 1, inputMode: 'numeric' }), rate: numberInput('', { value: rateOf(batches[0]) }) };
+      batch.addEventListener('change', () => { f.rate.value = rateOf(batches.find(b => b.id === Number(batch.value))); });
+      const { alert, button } = lineFields(f, 'Add line', v => {
+        const b = batches.find(x => x.id === Number(v.batch));
+        const qty = need(v.qty, 'Enter a whole-number quantity.', { integer: true, min: 1 });
+        if (!sale && qty > b.qty) throw new Error(`Only ${b.qty} in stock for batch ${b.batch_no}.`);
+        done({ batch: b, qty, rate: need(v.rate, 'Enter a rate.') });
+      });
+      setTimeout(() => f.qty.focus());
+      return [field('Batch', batch), h('div', { class: 'grid2' }, field('Quantity', f.qty), field('Rate (₹)', f.rate)),
+        h('small', null, `GST ${item.gst_rate}%`), alert, button];
+    },
+    lineSummary: l => `${l.batch.batch_no} · exp ${showExpiry(l.batch.expiry)} · ${l.qty} × ${money(l.rate)}`,
+    lineAmounts(l) {
+      const taxable = round2(l.qty * l.rate);
+      return { taxable, tax: round2(taxable * l.item.gst_rate / 100) };
+    },
+    async submit(state, data) {
+      const saved = await api('POST', '/returns', {
+        kind: sale ? 'sale' : 'purchase', party_id: state.party.id, date: data.date, reason: data.reason,
+        restock: data.restock === 'on', lines: state.lines.map(l => ({ batch_id: l.batch.id, qty: l.qty, rate: l.rate })),
+      });
+      go(`returns/${saved.id}`);
+    },
+  });
 }
 
 function searchList(title, opts, load, render, emptyNode) {
@@ -455,14 +562,17 @@ function stock() {
   return searchList('Stock', { action: link('Add item', 'items/new') },
     q => api('GET', `/reports/stock?q=${encodeURIComponent(q)}`),
     i => row(`items/${i.id}`, i.name, [i.manufacturer, i.pack].filter(Boolean).join(' · '),
-      `${i.stock} in stock`, i.stock > 0 && expiryTag(i.next_expiry)),
+      `${i.stock} in stock`, i.reorder_level > 0 && i.stock <= i.reorder_level
+        ? h('span', { class: 'tag warn' }, 'Low stock') : i.stock > 0 && expiryTag(i.next_expiry)),
     empty('No items yet. Add your first item, then a purchase to bring stock in.', link('Add first item', 'items/new', 'btn primary')));
 }
 
 async function itemView(id) {
   const [item, batches] = await Promise.all([api('GET', `/items/${id}`), api('GET', `/items/${id}/batches`)]);
   return page(item.name, { back: ['stock', 'Stock'], action: link('Edit item', `items/${id}/edit`) },
-    h('p', { class: 'muted' }, [item.manufacturer, item.pack, item.hsn && `HSN ${item.hsn}`, `GST ${item.gst_rate}%`].filter(Boolean).join(' · ')),
+    h('p', { class: 'muted' }, [item.manufacturer, item.pack, item.hsn && `HSN ${item.hsn}`, `GST ${item.gst_rate}%`,
+      item.reorder_level > 0 && `Reorder at ${item.reorder_level}`,
+      item.scheme_qty > 0 && item.scheme_free > 0 && `Scheme ${item.scheme_qty} + ${item.scheme_free} free`].filter(Boolean).join(' · ')),
     h('h2', null, 'Batches in stock'),
     list(batches, b => row(null, `Batch ${b.batch_no}`, `MRP ${money(b.mrp)} · Sale ${money(b.sale_rate)} · Cost ${money(b.purchase_rate)}`,
       `${b.qty}`, expiryTag(b.expiry)),
@@ -482,7 +592,12 @@ async function itemForm(id) {
       field('Pack', input('pack', { value: item.pack ?? '' }), 'e.g. 10×10'),
       field('HSN code', input('hsn', { value: item.hsn ?? '', inputMode: 'numeric' }))),
     field('GST %', h('select', { name: 'gst_rate' }, [0, 5, 12, 18, 28].map(r =>
-      h('option', { value: r, selected: r === (item.gst_rate ?? 12) }, `${r}%`))))));
+      h('option', { value: r, selected: r === (item.gst_rate ?? 12) }, `${r}%`)))),
+    field('Reorder level', numberInput('reorder_level', { value: item.reorder_level ?? 0, step: 1, inputMode: 'numeric' }),
+      'You are warned when stock falls to this quantity. 0 turns the warning off.'),
+    h('div', { class: 'grid2' },
+      field('Scheme: for every', numberInput('scheme_qty', { value: item.scheme_qty ?? 0, step: 1, inputMode: 'numeric' }), 'Quantity bought. 0 for no scheme.'),
+      field('Give free', numberInput('scheme_free', { value: item.scheme_free ?? 0, step: 1, inputMode: 'numeric' }), 'e.g. 10 and 1 for “10 + 1”.'))));
 }
 
 const plural = { customer: 'Customers', supplier: 'Suppliers' };
@@ -509,10 +624,13 @@ async function partyView(id) {
   const cell = (value, num) => h('td', { class: num && 'num' }, value);
   return page(party.name, { back: [`parties/${party.type}`, plural[party.type]], action: link('Edit', `parties/${id}/edit`) },
     h('div', { class: 'stats' }, h('div', { class: 'stat' },
-      h('span', null, customer ? 'Owes you' : 'You owe'), h('b', null, money(balance)))),
+      h('span', null, customer ? 'Owes you' : 'You owe'), h('b', null, money(balance))),
+    customer && party.credit_limit > 0 && h('div', { class: 'stat' },
+      h('span', null, 'Credit limit'), h('b', null, money(party.credit_limit)))),
     h('div', { class: 'actions' },
       link(customer ? 'Record receipt' : 'Record payment', `payments/new?party=${id}`, 'btn primary'),
-      customer ? link('New sale', 'sales/new') : link('Add purchase', 'purchases/new')),
+      customer ? link('New sale', 'sales/new') : link('Add purchase', 'purchases/new'),
+      link(customer ? 'Add sales return' : 'Add purchase return', `returns/new?kind=${customer ? 'sale' : 'purchase'}`)),
     h('h2', null, 'Ledger'),
     h('div', { class: 'scroll' }, h('table', null,
       h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Date'), h('th', { scope: 'col' }, 'Details'),
@@ -541,7 +659,9 @@ async function partyForm(id, query) {
       field('GSTIN', input('gstin', { value: party.gstin ?? '', autocapitalize: 'characters' })),
       field('Drug licence no.', input('dl_no', { value: party.dl_no ?? '' }))),
     field('Opening balance (₹)', numberInput('opening_balance', { value: party.opening_balance ?? 0, min: null }),
-      type === 'customer' ? 'What they already owed you before you started using this app.' : 'What you already owed them before you started using this app.')));
+      type === 'customer' ? 'What they already owed you before you started using this app.' : 'What you already owed them before you started using this app.'),
+    type === 'customer' && field('Credit limit (₹)', numberInput('credit_limit', { value: party.credit_limit ?? 0 }),
+      'You are warned on the sale screen when their balance reaches this. 0 for no limit.')));
 }
 
 async function paymentForm(query) {
@@ -595,6 +715,100 @@ async function settings() {
       saved));
 }
 
+async function lowStock() {
+  const rows = await api('GET', '/reports/low-stock');
+  return page('Low stock', { back: ['', 'Home'] },
+    h('p', { class: 'muted' }, 'Items at or below the reorder level you set on them.'),
+    list(rows, i => row(`items/${i.id}`, i.name, [i.manufacturer, i.pack].filter(Boolean).join(' · '),
+      `${i.stock} in stock`, h('small', null, `Reorder at ${i.reorder_level}`)),
+    empty('Nothing is running low. Set a reorder level on an item to be warned here.', link('Go to stock', 'stock'))));
+}
+
+async function reports(query) {
+  const from = query.get('from') || `${todayIso().slice(0, 8)}01`;
+  const to = query.get('to') || todayIso();
+  const s = await api('GET', `/reports/summary?from=${from}&to=${to}`);
+  const stat = (label, value, sub) => h('div', { class: 'stat' }, h('span', null, label), h('b', null, value), sub && h('span', null, sub));
+  const th = (label, num) => h('th', { class: num && 'num', scope: 'col' }, label);
+  const td = (value, num) => h('td', { class: num && 'num' }, value);
+  const sum = key => round2(s.gstByRate.reduce((t, r) => t + r[key], 0));
+  const download = (kind, label) => h('a', { class: 'btn', href: `/api/reports/register.csv?kind=${kind}&from=${from}&to=${to}`, download: '' }, label);
+  const picker_ = h('form', {
+    class: 'panel', onsubmit: e => { e.preventDefault(); const d = new FormData(e.target); go(`reports?from=${d.get('from')}&to=${d.get('to')}`); },
+  }, h('div', { class: 'grid2' },
+    field('From', input('from', { type: 'date', value: from, required: true })),
+    field('To', input('to', { type: 'date', value: to, required: true }))),
+  h('button', { class: 'btn', type: 'submit' }, 'Show report'));
+  return page('Reports', { back: ['more', 'More'] },
+    picker_,
+    h('h2', null, `${showDate(s.from)} to ${showDate(s.to)}`),
+    h('div', { class: 'stats' },
+      stat('Sales', money(s.sales.total), count(s.sales.count, 'invoice')),
+      stat('Purchases', money(s.purchases.total), count(s.purchases.count, 'bill')),
+      stat('Estimated gross profit', money(s.grossProfit), 'Sales less cost of goods'),
+      stat('Sales returns', money(s.salesReturns.total), count(s.salesReturns.count, 'note')),
+      stat('Purchase returns', money(s.purchaseReturns.total), count(s.purchaseReturns.count, 'note')),
+      stat('GST collected less GST paid', money(round2(sum('salesTax') - sum('purchaseTax'))), 'After returns')),
+    h('h2', null, 'GST by rate (after returns)'),
+    s.gstByRate.length ? h('div', { class: 'scroll' }, h('table', null,
+      h('thead', null, h('tr', null, th('GST %'), th('Sales taxable', true), th('GST on sales', true), th('Purchase taxable', true), th('GST on purchases', true))),
+      h('tbody', null, s.gstByRate.map(r => h('tr', null, td(`${r.rate}%`), td(money(r.salesTaxable), true), td(money(r.salesTax), true),
+        td(money(r.purchaseTaxable), true), td(money(r.purchaseTax), true)))))) : h('p', { class: 'muted' }, 'No bills in this period.'),
+    s.hsn.length > 0 && [h('h2', null, 'Sales by HSN code'), h('div', { class: 'scroll' }, h('table', null,
+      h('thead', null, h('tr', null, th('HSN'), th('GST %'), th('Qty', true), th('Taxable', true), th('GST', true))),
+      h('tbody', null, s.hsn.map(r => h('tr', null, td(r.hsn || '—'), td(`${r.gst_rate}%`), td(String(r.qty), true),
+        td(money(r.taxable), true), td(money(r.tax), true))))))],
+    h('h2', null, 'Download for your accountant'),
+    h('div', { class: 'actions' }, download('sales', 'Download sales register'), download('purchases', 'Download purchase register')),
+    h('p', { class: 'muted' }, 'CSV files open in Excel. Cancelled bills are left out.'));
+}
+
+async function users() {
+  const rows = await api('GET', '/users');
+  return page('Users', { back: ['more', 'More'], action: link('Add user', 'users/new', 'btn primary') },
+    list(rows, u => row(`users/${u.id}/edit`, u.name, `${u.username} · ${u.role === 'admin' ? 'Admin' : 'Staff'}`,
+      null, u.active ? null : h('span', { class: 'tag danger' }, 'Deactivated')), null));
+}
+
+async function userForm(id) {
+  const user = id ? (await api('GET', '/users')).find(u => u.id === Number(id)) : null;
+  if (id && !user) throw new ApiError('User not found.');
+  const roleField = field('Role', h('select', { name: 'role' },
+    [['staff', 'Staff — billing, stock and payments'], ['admin', 'Admin — also users, cancellations and business details']]
+      .map(([v, l]) => h('option', { value: v, selected: v === (user?.role ?? 'staff') }, l))));
+  return page(user ? `Edit ${user.name}` : 'Add user', { back: ['users', 'Users'] },
+    form(user ? 'Save user' : 'Add user', async data => {
+      if (user) {
+        await api('PUT', `/users/${id}`, { name: data.name, role: data.role, active: data.active === 'on', password: data.password || undefined });
+      } else {
+        await api('POST', '/users', data);
+      }
+      go('users');
+    },
+    field('Name', input('name', { value: user?.name ?? '', required: true, autocomplete: 'off' })),
+    user ? null : field('Username', input('username', { autocapitalize: 'none' }), 'They sign in with this. It can’t be changed later.'),
+    roleField,
+    field(user ? 'New password' : 'Password', input('password', { type: 'password', autocomplete: 'new-password' }),
+      user ? 'Leave blank to keep their current password. Changing it signs them out.' : 'At least 8 characters.'),
+    user && h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'active', checked: Boolean(user.active) }),
+      h('span', null, 'Can sign in', h('small', { style: 'display:block' }, 'Untick to deactivate this user without deleting their history.')))));
+}
+
+function passwordForm() {
+  const saved = h('p', { class: 'muted', role: 'status', hidden: true }, 'Password changed.');
+  return page('Change password', { back: ['more', 'More'] },
+    form('Change password', async data => {
+      saved.hidden = true;
+      if (data.password !== data.confirm) throw new ApiError('The two new passwords don’t match.');
+      await api('PUT', '/me/password', { current: data.current, password: data.password });
+      saved.hidden = false;
+    },
+    field('Current password', input('current', { type: 'password', autocomplete: 'current-password' })),
+    field('New password', input('password', { type: 'password', autocomplete: 'new-password' }), 'At least 8 characters.'),
+    field('Confirm new password', input('confirm', { type: 'password', autocomplete: 'new-password' })),
+    saved));
+}
+
 function more() {
   return page('More', {},
     h('ul', { class: 'list' }, [
@@ -604,9 +818,14 @@ function more() {
       ['payments/new?type=supplier', 'Record payment', 'Money paid to a supplier'],
       ['outstanding/customer', 'Customers owe you', 'Outstanding receivables'],
       ['outstanding/supplier', 'You owe suppliers', 'Outstanding payables'],
+      ['returns', 'Returns', 'Sales returns and purchase returns'],
+      ['reports', 'Reports', 'Sales, purchases, GST, profit, downloads'],
       ['expiry', 'Expiry', 'Expired and near-expiry batches'],
-      ['settings', 'Business details', 'Name, address, GSTIN, licence'],
-    ].map(([path, title, sub]) => h('li', null, row(path, title, sub)))),
+      ['low-stock', 'Low stock', 'Items at or below reorder level'],
+      isAdmin() && ['users', 'Users', 'Who can sign in, and their roles'],
+      isAdmin() && ['settings', 'Business details', 'Name, address, GSTIN, licence'],
+      ['password', 'Change password', `Signed in as ${me.name} (${me.username})`],
+    ].filter(Boolean).map(([path, title, sub]) => h('li', null, row(path, title, sub)))),
     h('div', { class: 'actions' }, h('button', {
       class: 'btn', type: 'button',
       onclick: async () => { await api('POST', '/logout', {}); boot(); },
@@ -624,6 +843,9 @@ const routes = [
   [/^more$/, more, 'more'], [/^parties\/(customer|supplier)$/, parties, 'more'],
   [/^parties\/new$/, q => partyForm(null, q), 'more'], [/^parties\/(\d+)$/, partyView, 'more'],
   [/^parties\/(\d+)\/edit$/, partyForm, 'more'], [/^payments\/new$/, paymentForm, 'more'],
+  [/^returns$/, returnsList, 'more'], [/^returns\/new$/, returnForm, 'more'], [/^returns\/(\d+)$/, id => billView('returns', id), 'more'],
+  [/^reports$/, reports, 'more'], [/^low-stock$/, lowStock, 'home'], [/^password$/, passwordForm, 'more'],
+  [/^users$/, users, 'more'], [/^users\/new$/, () => userForm(), 'more'], [/^users\/(\d+)\/edit$/, userForm, 'more'],
   [/^outstanding\/(customer|supplier)$/, outstanding, 'home'], [/^expiry$/, expiry, 'home'], [/^settings$/, settings, 'more'],
 ];
 
@@ -671,6 +893,7 @@ async function boot() {
       h('button', { class: 'btn primary', type: 'button', onclick: boot }, 'Try again')));
     return;
   }
+  me = session.user;
   if (!session.signedIn) return authScreen(session);
   main = h('main');
   nav = h('nav', { class: 'tabs', 'aria-label': 'Main' }, h('span', { class: 'brand' }, 'Pharma ERP'),

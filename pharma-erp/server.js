@@ -1,7 +1,7 @@
 // HTTP layer: password login, JSON API, static files. No dependencies.
 import http from 'node:http';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdir, readdir, unlink } from 'node:fs/promises';
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openStore, ValidationError } from './store.js';
@@ -21,30 +21,51 @@ class HttpError extends Error {
 
 const hashPassword = (password, salt) => scryptSync(password, salt, 64).toString('hex');
 
+function newCredentials(password) {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 200) {
+    throw new ValidationError('Password must be at least 8 characters.');
+  }
+  const salt = randomBytes(16).toString('hex');
+  return [hashPassword(password, salt), salt];
+}
+
+function passwordMatches(password, credentials) {
+  return Boolean(credentials) && typeof password === 'string' && password.length <= 200 &&
+    timingSafeEqual(Buffer.from(hashPassword(password, credentials.salt), 'hex'), Buffer.from(credentials.hash, 'hex'));
+}
+
+// Spreadsheet apps run cells that start with = + - @ as formulas; neutralise them.
+function csv(rows) {
+  const cell = value => {
+    let s = value === null || value === undefined ? '' : String(value);
+    if (typeof value !== 'number' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+  };
+  return rows.map(row => row.map(cell).join(',')).join('\r\n') + '\r\n';
+}
+
 export function createApp(store) {
-  const sessions = new Map(); // token → expiry (ms)
+  const sessions = new Map(); // token → { userId, expiry (ms) }
   const failures = new Map(); // ip → { count, until }
 
   function sessionOf(req) {
     const token = /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie ?? '')?.[1];
-    const expiry = token && sessions.get(token);
-    if (!expiry) return null;
-    if (expiry < Date.now()) { sessions.delete(token); return null; }
-    return token;
+    const session = token && sessions.get(token);
+    if (!session) return null;
+    const user = session.expiry > Date.now() ? store.getUser(session.userId) : null;
+    if (!user?.active) { sessions.delete(token); return null; }
+    return { token, user };
   }
 
-  function startSession(req, res) {
+  function endSessionsOf(userId) {
+    for (const [token, session] of sessions) if (session.userId === userId) sessions.delete(token);
+  }
+
+  function startSession(req, res, userId) {
     const token = randomBytes(32).toString('hex');
-    sessions.set(token, Date.now() + SESSION_MS);
+    sessions.set(token, { userId, expiry: Date.now() + SESSION_MS });
     const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}`);
-  }
-
-  function checkPassword(password) {
-    if (typeof password !== 'string' || password.length < 8 || password.length > 200) {
-      throw new ValidationError('Password must be at least 8 characters.');
-    }
-    return password;
   }
 
   async function body(req) {
@@ -69,16 +90,39 @@ export function createApp(store) {
 
   const found = value => { if (!value) throw new HttpError(404, 'Not found.'); return value; };
 
-  // [method, pattern, handler(ctx)] — ctx: { params, query, body() }
+  const period = c => [c.query.get('from'), c.query.get('to')];
+
+  // [method, pattern, handler(ctx), 'admin'?] — ctx: { params, query, user, body() }
   const routes = [
     ['GET', '/api/company', () => store.getCompany()],
-    ['PUT', '/api/company', async c => store.saveCompany(await c.body())],
+    ['PUT', '/api/company', async c => store.saveCompany(await c.body()), 'admin'],
+
+    ['GET', '/api/users', () => store.listUsers(), 'admin'],
+    ['POST', '/api/users', async c => {
+      const input = await c.body();
+      return store.createUser(input, ...newCredentials(input.password));
+    }, 'admin'],
+    ['PUT', '/api/users/:id', async c => {
+      const input = await c.body();
+      const id = Number(c.params.id);
+      const user = store.updateUser(id, input, ...(input.password ? newCredentials(input.password) : []));
+      if (!user.active || input.password) endSessionsOf(id);
+      return user;
+    }, 'admin'],
+    ['PUT', '/api/me/password', async c => {
+      const input = await c.body();
+      if (!passwordMatches(input.current, store.getCredentialsById(c.user.id))) {
+        throw new ValidationError('Your current password is not right.');
+      }
+      store.updateUser(c.user.id, {}, ...newCredentials(input.password));
+      return { ok: true };
+    }],
 
     ['GET', '/api/items', c => store.listItems(c.query.get('q') ?? '')],
     ['POST', '/api/items', async c => store.saveItem(await c.body())],
     ['GET', '/api/items/:id', c => store.getItem(c.params.id)],
     ['PUT', '/api/items/:id', async c => store.saveItem(await c.body(), Number(c.params.id))],
-    ['GET', '/api/items/:id/batches', c => store.listBatches(c.params.id)],
+    ['GET', '/api/items/:id/batches', c => store.listBatches(c.params.id, c.query.get('all') === '1')],
 
     ['GET', '/api/parties', c => store.listParties(c.query.get('type'), c.query.get('q') ?? '')],
     ['POST', '/api/parties', async c => store.saveParty(await c.body())],
@@ -89,10 +133,16 @@ export function createApp(store) {
     ['GET', '/api/purchases', () => store.listPurchases()],
     ['POST', '/api/purchases', async c => store.createPurchase(await c.body())],
     ['GET', '/api/purchases/:id', c => found(store.getPurchase(c.params.id))],
+    ['POST', '/api/purchases/:id/cancel', c => store.cancelPurchase(c.params.id), 'admin'],
 
     ['GET', '/api/sales', () => store.listSales()],
     ['POST', '/api/sales', async c => store.createSale(await c.body())],
     ['GET', '/api/sales/:id', c => found(store.getSale(c.params.id))],
+    ['POST', '/api/sales/:id/cancel', c => store.cancelSale(c.params.id), 'admin'],
+
+    ['GET', '/api/returns', () => store.listReturns()],
+    ['POST', '/api/returns', async c => store.createReturn(await c.body())],
+    ['GET', '/api/returns/:id', c => found(store.getReturn(c.params.id))],
 
     ['POST', '/api/payments', async c => store.createPayment(await c.body())],
 
@@ -100,9 +150,23 @@ export function createApp(store) {
     ['GET', '/api/reports/stock', c => store.stockReport(c.query.get('q') ?? '')],
     ['GET', '/api/reports/expiry', c => store.expiryReport(c.query.get('days') ?? 90)],
     ['GET', '/api/reports/outstanding', c => store.outstanding(c.query.get('type'))],
-  ].map(([method, pattern, handler]) => ({
-    method, handler,
-    regex: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>\\d{1,12})')}$`),
+    ['GET', '/api/reports/low-stock', () => store.lowStock()],
+    ['GET', '/api/reports/summary', c => store.summary(...period(c))],
+    ['GET', '/api/reports/register', c => store.register(c.query.get('kind'), ...period(c))],
+    ['GET', '/api/reports/register.csv', c => {
+      const kind = c.query.get('kind');
+      const rows = store.register(kind, ...period(c));
+      return {
+        download: `${kind}-${rows.length ? `${period(c).join('-to-')}` : 'empty'}.csv`,
+        text: csv([
+          ['Date', kind === 'sales' ? 'Invoice no.' : 'Bill no.', kind === 'sales' ? 'Customer' : 'Supplier', 'GSTIN', 'Taxable', 'GST', 'Total'],
+          ...rows.map(r => [r.date, r.number, r.party, r.gstin, r.taxable, r.tax, r.total]),
+        ]),
+      };
+    }],
+  ].map(([method, pattern, handler, role]) => ({
+    method, handler, role,
+    regex: new RegExp(`^${pattern.replaceAll('.', '\\.').replace(/:(\w+)/g, '(?<$1>\\d{1,12})')}$`),
   }));
 
   async function api(req, res, url) {
@@ -110,37 +174,39 @@ export function createApp(store) {
     const ip = req.socket.remoteAddress ?? '';
 
     if (url.pathname === '/api/session' && req.method === 'GET') {
-      return { setup: Boolean(store.getAuth()), signedIn: Boolean(sessionOf(req)) };
+      const user = sessionOf(req)?.user;
+      return {
+        setup: store.hasUsers(), signedIn: Boolean(user),
+        user: user ? { id: user.id, username: user.username, name: user.name, role: user.role } : null,
+      };
     }
     if (url.pathname === '/api/setup' && req.method === 'POST') {
-      if (store.getAuth()) throw new HttpError(409, 'This app is already set up.');
+      if (store.hasUsers()) throw new HttpError(409, 'This app is already set up.');
       const input = await ctx.body();
-      const password = checkPassword(input.password);
+      const credentials = newCredentials(input.password);
       store.saveCompany(input.company ?? {});
-      const salt = randomBytes(16).toString('hex');
-      store.setAuth(hashPassword(password, salt), salt);
-      startSession(req, res);
+      const user = store.createUser({ username: input.username || 'admin', name: input.name || 'Owner', role: 'admin' }, ...credentials);
+      startSession(req, res, user.id);
       return { ok: true };
     }
     if (url.pathname === '/api/login' && req.method === 'POST') {
       const failure = failures.get(ip);
       if (failure && failure.until > Date.now()) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
-      const { password } = await ctx.body();
-      const auth = store.getAuth();
-      const ok = auth && typeof password === 'string' && password.length <= 200 &&
-        timingSafeEqual(Buffer.from(hashPassword(password, auth.salt), 'hex'), Buffer.from(auth.hash, 'hex'));
-      if (!ok) {
+      const { username, password } = await ctx.body();
+      const credentials = store.getCredentials(username);
+      if (!passwordMatches(password, credentials) || !credentials.active) {
         const count = (failure?.count ?? 0) + 1;
         failures.set(ip, { count: count >= 5 ? 0 : count, until: count >= 5 ? Date.now() + 60_000 : 0 });
-        throw new HttpError(401, 'That password is not right.');
+        throw new HttpError(401, 'That username or password is not right.');
       }
       failures.delete(ip);
-      startSession(req, res);
+      startSession(req, res, credentials.id);
       return { ok: true };
     }
 
-    const token = sessionOf(req);
-    if (!token) throw new HttpError(401, 'Sign in to continue.');
+    const session = sessionOf(req);
+    if (!session) throw new HttpError(401, 'Sign in to continue.');
+    const { token, user } = session;
     if (url.pathname === '/api/logout' && req.method === 'POST') {
       sessions.delete(token);
       res.setHeader('Set-Cookie', 'sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
@@ -148,7 +214,9 @@ export function createApp(store) {
     }
     for (const route of routes) {
       const match = route.method === req.method && route.regex.exec(url.pathname);
-      if (match) return route.handler({ ...ctx, params: match.groups ?? {} });
+      if (!match) continue;
+      if (route.role === 'admin' && user.role !== 'admin') throw new HttpError(403, 'Only an admin can do this.');
+      return route.handler({ ...ctx, user, params: match.groups ?? {} });
     }
     throw new HttpError(404, 'Not found.');
   }
@@ -180,6 +248,13 @@ export function createApp(store) {
         return await serveStatic(res, decodeURIComponent(url.pathname));
       }
       const result = await api(req, res, url);
+      if (result?.download) {
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8', 'Cache-Control': 'no-store',
+          'Content-Disposition': `attachment; filename="${result.download.replace(/[^\w.-]/g, '_')}"`,
+        });
+        return res.end(`\uFEFF${result.text}`);
+      }
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(result));
     } catch (err) {
@@ -195,7 +270,30 @@ export function createApp(store) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '0.0.0.0';
-  const store = openStore(process.env.DB_FILE || path.join(process.cwd(), 'data.db'));
+  const dbFile = process.env.DB_FILE || path.join(process.cwd(), 'data.db');
+  const store = openStore(dbFile);
+
+  // One backup per day in ./backups next to the database; the newest 14 are kept.
+  const backupDir = process.env.BACKUP_DIR || path.join(path.dirname(path.resolve(dbFile)), 'backups');
+  const backup = async () => {
+    try {
+      await mkdir(backupDir, { recursive: true });
+      const existing = (await readdir(backupDir)).filter(f => /^data-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort();
+      const name = `data-${new Date().toISOString().slice(0, 10)}.db`;
+      if (!existing.includes(name)) {
+        store.backupTo(path.join(backupDir, name));
+        existing.push(name);
+        console.log(`Backup written: ${path.join(backupDir, name)}`);
+      }
+      for (const old of existing.slice(0, -14)) await unlink(path.join(backupDir, old));
+    } catch (err) {
+      console.error('Backup failed:', err.message);
+    }
+  };
+  if (dbFile !== ':memory:') {
+    backup();
+    setInterval(backup, 60 * 60 * 1000).unref();
+  }
   createApp(store).listen(port, host, () => {
     console.log(`Pharma ERP running at http://localhost:${port} (listening on ${host})`);
   });
