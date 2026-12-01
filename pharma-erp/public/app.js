@@ -192,6 +192,7 @@ async function home() {
     d.expired > 0 && h('p', { class: 'alert', style: 'margin-top:16px' },
       `${d.expired} expired ${d.expired === 1 ? 'batch is' : 'batches are'} still in stock. `, h('a', { href: '#/expiry' }, 'Review expiry')),
     h('div', { class: 'actions' },
+      link('Take order', 'orders/new'),
       link('Add purchase', 'purchases/new'), link('Record receipt', 'payments/new?type=customer'), link('Add item', 'items/new')));
 }
 
@@ -413,6 +414,205 @@ function purchaseForm() {
       go(`purchases/${purchase.id}`);
     },
   });
+}
+
+// ── sales orders ──────────────────────────────────────────────────────────
+// Taken at the customer's shop without choosing batches; the office turns a
+// pending order into an invoice and the server picks the batches.
+const ORDER_STATUS = { pending: ['Pending', 'tag warn'], invoiced: ['Invoiced', 'tag ok'], cancelled: ['Cancelled', 'tag danger'] };
+const orderTag = status => h('span', { class: ORDER_STATUS[status][1] }, ORDER_STATUS[status][0]);
+
+async function ordersList(query) {
+  const status = ORDER_STATUS[query.get('status')] ? query.get('status') : 'pending';
+  const orders = await api('GET', `/orders?status=${status}`);
+  return page('Orders', { back: ['more', 'More'], action: link('Take order', 'orders/new', 'btn primary') },
+    h('nav', { class: 'filters', 'aria-label': 'Show orders that are' }, Object.entries(ORDER_STATUS).map(([key, [label]]) =>
+      h('a', { class: 'btn', href: `#/orders?status=${key}`, 'aria-current': key === status ? 'true' : null }, label))),
+    list(orders, o => row(`orders/${o.id}`, o.party,
+      `${o.order_no} · ${showDate(o.date)} · ${count(o.lines, 'item')} · Taken by ${o.taken_by_name}`),
+    status === 'pending'
+      ? empty('No pending orders. Orders taken at a customer’s shop wait here until they are invoiced.', link('Take order', 'orders/new', 'btn primary'))
+      : empty(status === 'invoiced' ? 'No orders have been invoiced yet.' : 'No orders have been cancelled.', link('Show pending orders', 'orders'))));
+}
+
+function orderForm() {
+  const state = { party: null, item: null, lines: [] };
+  const partySlot = h('div');
+  const editorSlot = h('div', { class: 'stack' });
+  const linesSlot = h('div');
+  const freeFor = (item, qty) => (item.scheme_qty > 0 && item.scheme_free > 0 ? Math.floor(qty / item.scheme_qty) * item.scheme_free : 0);
+  const isShort = (item, qty, stock) => stock !== null && qty + freeFor(item, qty) > stock;
+
+  const drawParty = () => partySlot.replaceChildren(state.party
+    ? chosen('Customer', state.party.name, () => { state.party = null; drawParty(); })
+    : picker({
+      label: 'Customer', placeholder: 'Search by name', search: searchParties('customer'),
+      onPick: p => { state.party = p; drawParty(); },
+      emptyHint: h('span', null, 'No customers match. ', h('a', { href: '#/parties/new?type=customer' }, 'Add a customer')),
+    }));
+
+  const drawEditor = async () => {
+    if (!state.item) {
+      editorSlot.replaceChildren(picker({
+        label: 'Add item', placeholder: 'Search item name', search: searchItems,
+        onPick: i => { state.item = i; drawEditor(); },
+        emptyHint: h('span', null, 'No items match. ', h('a', { href: '#/items/new' }, 'Add an item')),
+      }));
+      return;
+    }
+    const item = state.item;
+    const done = () => { state.item = null; drawEditor(); drawLines(); };
+    editorSlot.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
+    // Expired batches can't be invoiced, so they are not counted as stock here.
+    let stock = null;
+    let expired = 0;
+    try {
+      const month = todayIso().slice(0, 7);
+      const batches = await api('GET', `/items/${item.id}/batches`);
+      stock = batches.filter(b => b.expiry >= month).reduce((sum, b) => sum + b.qty, 0);
+      expired = batches.reduce((sum, b) => sum + b.qty, 0) - stock;
+    } catch { /* the order can still be taken without the stock figure */ }
+    if (state.item !== item) return;
+
+    const existing = state.lines.find(l => l.item.id === item.id);
+    const qty = numberInput('', { step: 1, min: 1, inputMode: 'numeric', value: existing?.qty ?? '' });
+    const hint = h('span', { role: 'status' });
+    const check = () => {
+      const n = Number(qty.value) || 0;
+      const free = freeFor(item, n);
+      const short = n > 0 && isShort(item, n, stock);
+      hint.className = short ? 'short' : '';
+      hint.textContent = short
+        ? `${stock ? `Only ${stock} in stock.` : 'Out of stock.'} You can still take the order; the invoice will cover what is in stock then.`
+        : free ? `${free} free will be added under the scheme.` : existing ? 'Already on this order. Change the quantity here.' : '';
+    };
+    qty.addEventListener('input', check);
+    check();
+    const { alert, button } = lineFields({ qty }, existing ? 'Update quantity' : 'Add to order', v => {
+      const n = need(v.qty, 'Enter the quantity as a whole number, 1 or more.', { integer: true, min: 1 });
+      if (existing) Object.assign(existing, { qty: n, stock }); else state.lines.push({ item, qty: n, stock });
+      done();
+    });
+    setTimeout(() => qty.focus());
+    editorSlot.replaceChildren(
+      chosen('Item', item.name, done),
+      h('p', null,
+        stock === null ? 'Stock couldn’t be checked just now.' : ['In stock: ', h('strong', { class: 'num' }, String(stock))],
+        expired > 0 && ` · ${expired} expired, not counted`, item.pack && ` · Pack ${item.pack}`,
+        freeFor(item, item.scheme_qty) > 0 && ` · Scheme ${item.scheme_qty} + ${item.scheme_free} free`),
+      field('Quantity', qty, hint), alert, button);
+  };
+
+  const drawLines = () => linesSlot.replaceChildren(
+    h('h2', null, state.lines.length ? `Items on this order (${state.lines.length})` : 'Items on this order'),
+    list(state.lines, line => h('div', { class: 'row' },
+      h('div', null, h('strong', null, line.item.name),
+        h('small', null, [
+          freeFor(line.item, line.qty) > 0 && `+ ${freeFor(line.item, line.qty)} free`,
+          line.stock !== null && `${line.stock} in stock`,
+        ].filter(Boolean).join(' · '), isShort(line.item, line.qty, line.stock) && [' ', h('span', { class: 'tag warn' }, 'Short')])),
+      h('div', { class: 'end' }, h('span', { class: 'num' }, `Qty ${line.qty}`),
+        h('div', null, h('button', {
+          type: 'button', class: 'btn quiet danger', 'aria-label': `Remove ${line.item.name}`,
+          onclick: () => { state.lines.splice(state.lines.indexOf(line), 1); drawLines(); },
+        }, 'Remove')))),
+    h('p', { class: 'muted' }, 'No items yet. Search for an item above to add one.')));
+
+  drawParty(); drawEditor(); drawLines();
+  return page('Take order', { back: ['orders', 'Orders'] },
+    form('Save order', async data => {
+      if (!state.party) throw new ApiError('Choose a customer first.');
+      if (state.item) throw new ApiError(`${state.item.name} is not on the order yet. Add it, or tap Change to leave it out, then save.`);
+      if (!state.lines.length) throw new ApiError('Add at least one item to the order.');
+      const order = await api('POST', '/orders', {
+        customer_id: state.party.id, date: data.date, note: data.note,
+        lines: state.lines.map(l => ({ item_id: l.item.id, qty: l.qty })),
+      });
+      go(`orders/${order.id}`);
+    },
+    partySlot,
+    field('Order date', input('date', { type: 'date', value: todayIso(), required: true })),
+    h('div', { class: 'panel stack' }, editorSlot),
+    linesSlot,
+    field('Note (optional)', h('textarea', { name: 'note', maxLength: 500 }), 'Anything the office should know, such as when to deliver.')));
+}
+
+async function orderView(id) {
+  const order = await api('GET', `/orders/${id}`);
+  const pending = order.status === 'pending';
+  const invoiced = order.status === 'invoiced';
+  const short = order.lines.filter(l => l.short > 0);
+  const nothing = order.lines.every(l => l.supply === 0);
+  const shortList = () => h('ul', { class: 'plain' }, short.map(l => h('li', null,
+    `${l.item}: ordered ${l.qty}, ${pending ? `${l.supply} can be invoiced` : `invoiced ${l.supply}`}, short by ${l.short}`)));
+  const alert = h('p', { class: 'alert', role: 'alert', hidden: true });
+  const fail = err => {
+    alert.textContent = err instanceof ApiError ? err.message : 'Something went wrong. Try again.';
+    alert.hidden = false;
+    alert.scrollIntoView({ block: 'nearest' });
+    if (!(err instanceof ApiError)) console.error(err);
+  };
+  // Named in-page confirmation, as on the invoice screen.
+  const confirmSlot = h('div');
+  const ask = (label, ...content) => {
+    alert.hidden = true;
+    confirmSlot.replaceChildren(h('div', { class: 'panel stack', role: 'group', 'aria-label': label }, ...content));
+    confirmSlot.querySelector('button').focus();
+  };
+  const closeConfirm = () => { alert.hidden = true; confirmSlot.replaceChildren(); };
+
+  // With nothing short the invoice opens straight away; otherwise the order page
+  // comes back showing what the invoice left out.
+  const createInvoice = async event => {
+    const button = event.currentTarget;
+    alert.hidden = true;
+    button.disabled = true;
+    try {
+      const result = await api('POST', `/orders/${id}/invoice`, { date: todayIso() });
+      if (result.shortages.length) render(); else go(`sales/${result.sale.id}`);
+    } catch (err) {
+      fail(err);
+      button.disabled = false;
+    }
+  };
+  const askInvoice = event => {
+    if (!short.length || nothing) return createInvoice(event);
+    ask('Create invoice with items short',
+      h('p', null, `${short.length === 1 ? '1 item is' : `${short.length} items are`} short. The invoice will cover only what is in stock:`),
+      shortList(),
+      h('p', { class: 'muted' }, 'The short quantities are not carried forward. Take a new order for them when stock arrives.'),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn primary', type: 'button', onclick: createInvoice }, 'Create invoice'),
+        h('button', { class: 'btn', type: 'button', onclick: closeConfirm }, 'Keep order pending')));
+  };
+  const askCancel = () => ask('Cancel order',
+    h('p', null, `Cancel order ${order.order_no} for ${order.party.name}? It will not be invoiced. This can’t be undone.`),
+    h('div', { class: 'actions' },
+      h('button', {
+        class: 'btn danger', type: 'button',
+        onclick: async () => { try { await api('POST', `/orders/${id}/cancel`, {}); render(); } catch (err) { fail(err); } },
+      }, 'Cancel order'),
+      h('button', { class: 'btn', type: 'button', onclick: closeConfirm }, 'Keep order')));
+
+  return page(`Order ${order.order_no}`, { back: ['orders', 'Orders'] },
+    h('div', { class: 'stack' },
+      h('p', { class: 'muted' }, orderTag(order.status), ` ${showDate(order.date)} · Taken by ${order.taken_by_name}`),
+      order.status === 'cancelled' && h('p', { class: 'alert' }, 'This order was cancelled. It is kept for your records only.'),
+      invoiced && h('div', { class: 'panel stack' },
+        h('p', null, `Invoiced as ${order.invoice_no}.`, order.sale_cancelled ? ' That invoice was cancelled later.' : null),
+        short.length > 0 && [h('p', null, `${short.length === 1 ? '1 item was' : `${short.length} items were`} short on the invoice:`), shortList()],
+        h('div', null, link(`Open invoice ${order.invoice_no}`, `sales/${order.sale_id}`, 'btn primary'))),
+      partyBlock('Customer', order.party),
+      order.note && h('div', { class: 'panel' }, h('small', null, 'Note'), h('div', { class: 'note' }, order.note))),
+    h('h2', null, `Items (${order.lines.length})`),
+    list(order.lines, l => row(null, l.item,
+      [l.pack, invoiced && `Invoiced ${l.supply}`, l.free > 0 && `+ ${l.free} free`, pending && `${l.stock} in stock`].filter(Boolean).join(' · '),
+      `Qty ${l.qty}`, l.short > 0 ? h('span', { class: 'tag warn' }, `Short by ${l.short}`) : null), null),
+    pending && nothing && h('p', { class: 'muted pad' }, 'Nothing on this order is in stock right now. Add a purchase to bring stock in before invoicing.'),
+    pending && h('div', { class: 'actions' },
+      h('button', { class: 'btn primary', type: 'button', onclick: askInvoice }, 'Create invoice'),
+      h('button', { class: 'btn danger', type: 'button', onclick: askCancel }, 'Cancel order')),
+    h('div', { class: 'stack' }, confirmSlot, alert));
 }
 
 function partyBlock(heading, p) {
@@ -812,6 +1012,7 @@ function passwordForm() {
 function more() {
   return page('More', {},
     h('ul', { class: 'list' }, [
+      ['orders', 'Orders', 'Orders taken from customers, waiting to be invoiced'],
       ['parties/customer', 'Customers', 'Ledgers and balances'],
       ['parties/supplier', 'Suppliers', 'Ledgers and balances'],
       ['payments/new?type=customer', 'Record receipt', 'Money received from a customer'],
@@ -838,6 +1039,7 @@ const routes = [
   [/^sales$/, salesList, 'sales'], [/^sales\/new$/, saleForm, 'sales'], [/^sales\/(\d+)$/, id => billView('sales', id), 'sales'],
   [/^purchases$/, purchasesList, 'purchases'], [/^purchases\/new$/, purchaseForm, 'purchases'],
   [/^purchases\/(\d+)$/, id => billView('purchases', id), 'purchases'],
+  [/^orders$/, ordersList, 'more'], [/^orders\/new$/, orderForm, 'more'], [/^orders\/(\d+)$/, orderView, 'more'],
   [/^stock$/, stock, 'stock'], [/^items\/new$/, () => itemForm(), 'stock'],
   [/^items\/(\d+)$/, itemView, 'stock'], [/^items\/(\d+)\/edit$/, itemForm, 'stock'],
   [/^more$/, more, 'more'], [/^parties\/(customer|supplier)$/, parties, 'more'],
